@@ -13802,6 +13802,67 @@ def _coop_replicable(lines: list[str], tile_var_vec_n: dict[str, int], adjoint: 
     return True
 
 
+def _drop_dead_cholesky_reverse(lines: list[str]) -> list[str]:
+    """Remove ``adj_tile_cholesky`` calls whose result is never read, and
+    then the replayed ``tile_cholesky`` whose factor nothing reads any more.
+
+    ``adj_tile_cholesky`` only accumulates into ``adj_A``. When no other
+    statement mentions ``adj_A`` (e.g. Featherstone's
+    ``tile_cholesky(tile_diag_add(H, R))``: ``tile_diag_add`` has no adjoint,
+    so the gradient stops there on every backend), the call has no
+    observable effect. The replayed factorization feeding it is then dead
+    as well when its result appears only as the (unread) value operand of
+    ``adj_tile_store``. Dropping both is exact.
+    """
+    def code(raw: str) -> str:
+        return raw.split("//", 1)[0]
+
+    def mentions(name: str, skip: set[int]) -> bool:
+        pat = re.compile(r"\b" + re.escape(name) + r"\b")
+        return any(pat.search(code(raw)) for i, raw in enumerate(lines) if i not in skip)
+
+    dead: set[int] = set()
+    for i, raw in enumerate(lines):
+        m = _ADJ_TILE_CHOLESKY_PAT.search(code(raw))
+        if m is None or code(raw).strip() != m.group(0) + ";":
+            continue
+        args = [a.strip() for a in m.group(2).split(",")]
+        if len(args) != 11 or not args[8].startswith("adj_") or mentions(args[8], {i}):
+            continue
+        dead.add(i)
+        out_var = args[4]
+        if not out_var.startswith("var_"):
+            continue
+        # The replayed factorization of ``out_var``: dead if every other
+        # mention is the value operand of an adj_tile_store.
+        prod = [
+            j
+            for j, r in enumerate(lines)
+            if re.match(r"\s*" + re.escape(out_var) + r"\s*=\s*wp::tile_cholesky\s*<", code(r))
+        ]
+        if len(prod) != 1:
+            continue
+        ok = True
+        pat = re.compile(r"\b" + re.escape(out_var) + r"\b")
+        for j, r in enumerate(lines):
+            if j in dead or j == prod[0] or not pat.search(code(r)):
+                continue
+            ms = _ADJ_TILE_ARRAY_PAT.match(code(r))
+            if ms is None or ms.group("op") != "tile_store":
+                ok = False
+                break
+            a2 = [a.strip() for a in _split_top_level_args(ms.group("args"))]
+            ndim = (len(a2) - _ADJ_TILE_ARRAY_FIXED["tile_store"]) // 2
+            if sum(1 for a in a2 if a == out_var) != 1 or a2[1 + ndim] != out_var:
+                ok = False
+                break
+        if ok:
+            dead.add(prod[0])
+    if not dead:
+        return lines
+    return [raw for i, raw in enumerate(lines) if i not in dead]
+
+
 def _coop_reverse_size(lines: list[str], tile_var_dims: dict[str, tuple[int, int, str]]) -> int:
     """The factor size of a backward kernel's ``adj_tile_cholesky`` /
     ``adj_tile_lower_solve`` calls if all of them fit the cooperative
@@ -20648,6 +20709,8 @@ def _generate_msl_kernel_uncached(
     # kernel that the scan below would make cooperative must be safe to
     # replicate too, or it stays serial (a lane-replicated atomic would apply
     # 32 times; before r11 it did, forward and backward).
+    if adjoint:
+        forward_lines = _drop_dead_cholesky_reverse(forward_lines)
     _linalg_reverse = adjoint and any(_LINALG_REVERSE_PAT.search(raw) for raw in forward_lines)
     _coop_reverse_n = 0
     _replicable = coop_block_n == 0 and _coop_replicable(forward_lines, tile_var_vec_n, adjoint)
