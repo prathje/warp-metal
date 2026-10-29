@@ -13878,9 +13878,10 @@ _COOP_REVERSE_UNSAFE_PAT = re.compile(
     r"\bwp::(?:\w*atomic\w*|\w*store\w*|\w*print\w*|\w*scatter\w*|adj_tile_load_\w+|adj_array\w*|adj_view\w*|"
     r"adj_index\w*|adj_lookup\w*|\w*hash_grid\w*|\w*mesh_\w*|\w*bvh_\w*|\w*volume_\w*|\w*texture\w*)\s*[<(]"
 )
-# In a forward body plain stores of the replicated values are idempotent;
-# atomics and prints are not.
-_COOP_FORWARD_UNSAFE_PAT = re.compile(r"\bwp::(?:\w*atomic\w*|\w*print\w*)\s*[<(]")
+# In a forward body plain stores of the replicated values are idempotent, and
+# so are atomic min / max / and / or; accumulating or exchanging atomics and
+# prints are not.
+_COOP_FORWARD_UNSAFE_PAT = re.compile(r"\bwp::(?:\w*atomic_(?:add|sub|inc|dec|xor|cas|exch)\w*|\w*print\w*)\s*[<(]")
 _ADJ_TILE_IO_PAT = re.compile(r"\bwp::adj_tile_(?:load|store)\s*\(([^)]*)\)")
 
 
