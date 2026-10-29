@@ -170,6 +170,71 @@ class TestMetalR11MultiBlock(unittest.TestCase):
         for native in (True, False):
             _run_metal(self, snippet, native)
 
+    def test_atomics_in_cooperative_kernel_apply_once(self):
+        # Every lane of a cooperative kernel runs the scalar body: atomics
+        # (scalar, vector, ``+=``, inlined func, cas, tile_atomic_add) and the
+        # MLX init seed landed 32 times. Outputs longer than the launch check
+        # the seed's grid stride; the atomic counter checks the broadcast of
+        # the returned value.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            N = 27
+            NW = 3
+
+            @wp.func
+            def f_add(a: wp.array[float], i: int, v: float):
+                wp.atomic_add(a, i, v)
+
+            def make(tag):
+                @wp.kernel(module=f"r11_mblock_atomic_{tag}_{int(wp.config.metal_native_dispatch)}",
+                           enable_backward=False)
+                def k(M: wp.array3d[float], y: wp.array2d[float], af: wp.array[float], av: wp.array[wp.vec3],
+                      ai: wp.array[int], am: wp.array[float], a2: wp.array2d[float], slots: wp.array[float],
+                      ac: wp.array[int], at: wp.array2d[float]):
+                    w = wp.tid()
+                    L = wp.tile_cholesky(wp.tile_load(M[w], shape=(N, N)))
+                    d = L[0, 0]
+                    wp.atomic_add(af, w, d)
+                    wp.atomic_sub(af, w, 0.5)
+                    wp.atomic_add(av, w, wp.vec3(d, 1.0, 2.0))
+                    slot = wp.atomic_add(ai, 0, 1)
+                    wp.atomic_max(am, w, d)
+                    a2[w, 0] += d
+                    f_add(af, w, 1.0)
+                    old = wp.atomic_cas(ac, w, 0, slot + 1)
+                    slots[w] = float(slot) + 10.0 * float(old)
+                    x = wp.tile_cholesky_solve(L, wp.tile_load(y[w], shape=(N,)))
+                    wp.tile_atomic_add(at[w], x)
+                return k
+
+            rng = np.random.default_rng(2)
+            Mn = np.stack([spd(rng, N) for _ in range(NW)])
+            yn = rng.standard_normal((NW, N)).astype(np.float32)
+
+            def launch(k, dev):
+                outs = [wp.full(NW + 5, 1.0, dtype=float, device=dev), wp.zeros(NW, dtype=wp.vec3, device=dev),
+                        wp.zeros(1, dtype=int, device=dev), wp.zeros(NW, dtype=float, device=dev),
+                        wp.full((NW + 5, 1), 2.0, dtype=float, device=dev), wp.zeros(NW, dtype=float, device=dev),
+                        wp.zeros(NW, dtype=int, device=dev), wp.full((NW, N), 1.0, dtype=float, device=dev)]
+                wp.launch_tiled(k, dim=NW, inputs=[wp.array(Mn, device=dev), wp.array(yn, device=dev)], outputs=outs,
+                                block_dim=32, device=dev)
+                return [o.numpy() for o in outs]
+
+            r = run_variants(make, launch)
+            for name in ("tg", "priv"):
+                for i, (got, ref) in enumerate(zip(r[name], r["cpu"])):
+                    if i in (5, 6):
+                        # Slots are handed out in launch order: compare as a set,
+                        # and each world's cas must see 0 and write its slot + 1.
+                        np.testing.assert_array_equal(np.sort(got.ravel()), np.sort(ref.ravel()), err_msg=f"{name} {i}")
+                    else:
+                        np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5, err_msg=f"{name} {i}")
+                np.testing.assert_array_equal(r[name][6], r[name][5].astype(np.int32) + 1)
+            """
+        )
+        for native in (True, False):
+            _run_metal(self, snippet, native)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

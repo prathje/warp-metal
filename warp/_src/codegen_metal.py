@@ -8708,6 +8708,58 @@ _COOP_CHOL_MIN_N = 24
 _COOP_CHOL_MAX_N = 88
 
 
+# Read-modify-write atomics (not ``atomic_load`` / ``atomic_store``, which the
+# 32 lanes repeat harmlessly with identical operands).
+_COOP_RMW_ATOMIC_PAT = re.compile(
+    r"\b(?:atomic_fetch_\w+_explicit|atomic_exchange_explicit|atomic_compare_exchange_\w+|wp_atomic_\w+|"
+    r"wp_f64_atomic_\w+)\s*\("
+)
+_COOP_ATOMIC_LHS_PAT = re.compile(r"^\s*(?:if\s*\([^;]*\)\s*)?(var_\w+)(?:\.c\[[^\]]*\])?\s*=[^=]")
+_COOP_BROADCAST_TYPES = frozenset({"float", "int", "uint", "half", "short", "ushort"})
+
+
+def _coop_lane0_atomics(body_lines: list[str], kernel_name: str) -> list[str]:
+    """Run each read-modify-write atomic of a cooperative kernel on lane 0 only.
+
+    All 32 lanes of a cooperative tile kernel execute the scalar body
+    redundantly, so an unguarded ``atomic_add`` landed 32 times (and
+    ``atomic_cas`` / ``atomic_exch`` handed each lane a different old value).
+    The statement is guarded by ``_coop_lane == 0u``; a returned value the
+    body reads is broadcast from lane 0 (lanes are converged here: the body
+    has no lane-dependent control flow). Shapes this cannot rewrite raise.
+    """
+    text = "\n".join(body_lines)
+    out: list[str] = []
+    for ln in body_lines:
+        if not _COOP_RMW_ATOMIC_PAT.search(ln):
+            out.append(ln)
+            continue
+        stripped = ln.strip()
+        if not stripped.endswith(";") or stripped.count("{") != stripped.count("}"):
+            raise MetalCodegenError(
+                f"Kernel '{kernel_name}': cannot run the atomic statement {stripped[:120]!r} of a cooperative "
+                "tile kernel on one lane (all 32 lanes would apply it)"
+            )
+        indent = ln[: len(ln) - len(ln.lstrip())]
+        out.append(f"{indent}if (_coop_lane == 0u) {{ {stripped} }}")
+        m = _COOP_ATOMIC_LHS_PAT.match(ln)
+        if m is None:
+            continue
+        var = m.group(1)
+        uses = len(re.findall(rf"\b{var}\b", text))
+        decl = re.search(rf"^\s*(?:const\s+)?(\w+)\s+{var}\s*(?:=[^;]*)?;", text, re.M)
+        n_decl = 1 if decl else 0
+        n_assign = len(re.findall(rf"\b{var}(?:\.c\[[^\]]*\])?\s*=[^=]", text))
+        if uses <= n_decl + n_assign:
+            continue  # previous value never read
+        if decl is None or decl.group(1) not in _COOP_BROADCAST_TYPES or ".c[" in m.group(0):
+            raise MetalCodegenError(
+                f"Kernel '{kernel_name}': the value returned by the atomic statement {stripped[:120]!r} of a "
+                "cooperative tile kernel is read, and its type cannot be broadcast from lane 0"
+            )
+        out.append(f"{indent}{var} = metal::simd_broadcast({var}, (ushort)0);")
+    return out
+
 # --- Cooperative load/store: kept for future use --------------------
 # Tried in commit 02bfba9e and 38f74e5d. At the sizes we currently
 # ship (N ≤ 88, tile fits in L1 cache), ``_emit_tile_load_coop``'s
@@ -22491,6 +22543,14 @@ def _generate_msl_kernel_uncached(
         # index — every thread in the threadgroup gets the same
         # worldid and the cooperative helpers stay in lockstep.
         body_lines = [ln.replace("thread_position_in_grid.x", "threadgroup_position_in_grid.x") for ln in body_lines]
+        # The init prologue's grid stride counts threadgroups (worlds), not lanes.
+        body_lines = [
+            ln.replace(
+                "int _init_gridx = (int)threads_per_grid.x;", "int _init_gridx = (int)(threads_per_grid.x / 32u);"
+            )
+            for ln in body_lines
+        ]
+        body_lines = _coop_lane0_atomics(body_lines, adj.fun_name)
 
     # ``bool_local = arr;`` — Warp >= 1.18 lowers short-circuit ``and``/``or``
     # (e.g. ``if row_counts and row >= 0:`` in ``warp.sparse.bsr_row_index``)
