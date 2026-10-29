@@ -142,6 +142,11 @@ kernel void wp_icb_ctrl(const device WpCtrlOp& op [[buffer(0)]],
 
 
 # Replay-program opcodes (see ``MetalDispatcher._build_program``).
+# Flat graphs replay as one ``executeCommandsInBuffer`` range with ICB command barriers at
+# the dependency-chunk boundaries (``WARP_METAL_FLAT_SINGLE_RANGE=0``: one range plus an
+# encoder barrier per chunk, the previous behaviour).
+_FLAT_SINGLE_RANGE = os.environ.get("WARP_METAL_FLAT_SINGLE_RANGE", "1") not in ("0", "false", "False", "off")
+
 _OP_EXEC = 0
 _OP_GATE = 1
 _OP_EXEC_IND = 2
@@ -2082,6 +2087,15 @@ class MetalDispatcher:
             for start, _length in chunks:
                 if start > 0:
                     icb.indirectComputeCommandAtIndex_(start).setBarrier()
+        elif chunks is not None and _FLAT_SINGLE_RANGE:
+            # Flat graph: the same ICB command barriers, so :meth:`replay` executes all
+            # commands as ONE range (an encoder barrier + execute per chunk costs ~4 us of
+            # GPU time per chunk vs ~1.2 us, and host time per chunk).
+            icb = st["icb"]
+            for start, _length in chunks:
+                if start > 0:
+                    icb.indirectComputeCommandAtIndex_(start).setBarrier()
+            chunks = [(0, st["count"])] if st["count"] > 0 else None
         for _fn, _keep, source in st["refresh"]:
             if source is not None and (not st["has_modes"] or id(source) in st["all_writes"]):
                 for _f, keep, _s in st["refresh"]:
@@ -2558,8 +2572,9 @@ class MetalDispatcher:
         # we'd need to thread per-binding usage through the recording
         # path. Leave that as a follow-up.
         usage = Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite
-        for r in graph._resources:
-            encoder.useResource_usage_(r, usage)
+        if graph._resources:
+            # One call for all of them (a call per resource costs ~0.4 us of host time each).
+            encoder.useResources_count_usage_(graph._resources, len(graph._resources), usage)
         # BVH / mesh buffers reached via descriptor gpuAddresses — the
         # recorded resource list covers those known at record time; this
         # covers ones registered since.

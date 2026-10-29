@@ -127,6 +127,41 @@ def _u64_max_old(vals: wp.array[wp.uint64], out: wp.array[wp.uint64], old: wp.ar
     old[i] = wp.atomic_max(out, 0, vals[i])
 
 
+@wp.kernel
+def _axpy_shifted(x: wp.array[wp.float32], y: wp.array[wp.float32], a: wp.float32):
+    # y[i] = a * y[i] + x[(i + n / 2 + 7) % n]: reads a far-away thread's x, so it races with
+    # an unfinished writer of x.
+    i = wp.tid()
+    n = x.shape[0]
+    y[i] = a * y[i] + x[(i + n // 2 + 7) % n]
+
+
+@wp.kernel
+def _shift_into(src: wp.array[wp.float32], dst: wp.array[wp.float32], s: int, a: float):
+    # dst[i] = a * dst[i] + src[(7 i + s) % n]: reads far-away elements of src.
+    i = wp.tid()
+    dst[i] = a * dst[i] + src[(i * 7 + s) % src.shape[0]]
+
+
+@wp.kernel
+def _count_into(src: wp.array[wp.float32], acc: wp.array[wp.float32]):
+    i = wp.tid()
+    wp.atomic_add(acc, i % 64, wp.float32(wp.int32(wp.abs(src[i]) * 4.0) % 8))
+
+
+@wp.kernel
+def _to_sort_keys(src: wp.array[wp.float32], keys: wp.array[wp.int32], vals: wp.array[wp.int32]):
+    i = wp.tid()
+    keys[i] = wp.int32(src[(i * 13) % src.shape[0]] * 100.0) % 1000
+    vals[i] = i
+
+
+@wp.kernel
+def _add_sorted(vals: wp.array[wp.int32], dst: wp.array[wp.float32]):
+    i = wp.tid()
+    dst[i] = dst[i] + wp.float32(vals[i] % 17)
+
+
 EMPTY_KEY = wp.constant(wp.uint64(0xFFFFFFFFFFFFFFFF))
 
 
@@ -232,6 +267,108 @@ class TestMetalRuntime(unittest.TestCase):
         self._scoped.__exit__(None, None, None)
 
     # -- capture state ------------------------------------------------------
+
+    def test_flat_graph_replays_as_one_range(self):
+        """A flat graph replays all commands as one ICB range with command barriers at the
+        dependency-chunk boundaries: same results as eager launches, independent work still
+        shares chunks, and repeated replays stay exact."""
+        from warp._src import metal_dispatch  # noqa: PLC0415
+
+        if not metal_dispatch._FLAT_SINGLE_RANGE:
+            self.skipTest("WARP_METAL_FLAT_SINGLE_RANGE=0")
+        n = 1 << 20
+        rng = np.random.default_rng(4)
+        x0 = rng.random(n).astype(np.float32)
+        y0 = rng.random(n).astype(np.float32)
+        z0 = rng.random(n).astype(np.float32)
+
+        def step(x, y, z):
+            for _ in range(40):
+                wp.launch(_incr, dim=n, inputs=[x])  # RAW / WAR chain through x and y
+                wp.launch(_axpy_shifted, dim=n, inputs=[x, y, 0.5])
+                wp.launch(_axpy_shifted, dim=n, inputs=[y, x, 0.25])
+                wp.launch(_incr, dim=n, inputs=[z])  # independent of the chain
+                wp.copy(z, y, count=n // 3)
+
+        ref = [wp.array(v) for v in (x0, y0, z0)]
+        for _ in range(3):
+            step(*ref)
+        arrs = [wp.array(v) for v in (x0, y0, z0)]
+        with wp.ScopedCapture() as capture:
+            step(*arrs)
+        graph = capture.graph._metal_graph
+        self.assertIsNone(graph._program)
+        self.assertEqual(graph._chunks, [(0, graph.count)])
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        for got, want in zip(arrs, ref, strict=True):
+            np.testing.assert_array_equal(got.numpy(), want.numpy())
+
+    def test_flat_graph_random_dependencies_match_eager(self):
+        """Random command sequences (RAW / WAR / WAW across commands, aliasing views of one
+        allocation, strided views, copies, fills, atomics, scans and sorts in the capture):
+        replays of the flat graph (one ICB range, command barriers) equal eager launches."""
+        from warp._src import metal_utils  # noqa: PLC0415
+
+        self._force_device_utils()
+        n = 1 << 18
+        nsort = 1500
+
+        def make(seed):
+            r = np.random.default_rng(seed)
+            big = [wp.array((r.random(n) * 2.0).astype(np.float32)) for _ in range(4)]
+            return big, wp.zeros(64, dtype=float), wp.zeros(2 * nsort, dtype=wp.int32), wp.zeros(
+                2 * nsort, dtype=wp.int32
+            ), wp.zeros(n, dtype=float)
+
+        def run(st, ops):
+            big, acc, keys, vals, scan = st
+            v = [*big, big[0][n // 4 : 3 * n // 4], big[1][n // 2 :], big[2][::2], big[3][1::3]]
+            for kind, a, b, s in ops:
+                if (a % 4) == (b % 4):  # a kernel reading another index of the buffer it writes races
+                    b = b + 1
+                if kind == "shift":
+                    src, dst = v[a], v[b % 8]
+                    if dst.shape[0] > src.shape[0] or not dst.is_contiguous:
+                        dst = big[b % 4]
+                    wp.launch(_shift_into, dim=dst.shape[0], inputs=[src, dst, s, 0.5])
+                elif kind == "incr":
+                    wp.launch(_incr, dim=v[a].shape[0], inputs=[v[a]])
+                elif kind == "copy":
+                    cnt = n // 3
+                    wp.copy(big[b % 4], big[a % 4], dest_offset=s % (n - cnt), src_offset=(3 * s) % (n - cnt), count=cnt)
+                elif kind == "fill":
+                    if a % 2:
+                        v[b % 6].fill_(float(s % 5))
+                    else:
+                        big[b % 4][s % (n // 2) : s % (n // 2) + 1000].zero_()
+                elif kind == "atomic":
+                    wp.launch(_count_into, dim=v[a].shape[0], inputs=[v[a], acc])
+                elif kind == "scan":
+                    wp.utils.array_scan(big[a % 4], scan, inclusive=bool(s % 2))
+                    wp.launch(_shift_into, dim=n, inputs=[scan, big[b % 4], s, 0.25])
+                else:
+                    wp.launch(_to_sort_keys, dim=nsort, inputs=[v[a], keys, vals])
+                    wp.utils.radix_sort_pairs(keys, vals, nsort)
+                    wp.launch(_add_sorted, dim=nsort, inputs=[vals, big[b % 4]])
+
+        kinds = ["shift", "shift", "shift", "incr", "copy", "fill", "atomic", "scan", "sort"]
+        self.assertLessEqual(nsort, metal_utils._RADIX_SMALL_MAX)
+        for seed in range(6):
+            r = np.random.default_rng(100 + seed)
+            ops = [(kinds[r.integers(len(kinds))], *(int(x) for x in r.integers(0, 8, 2)), int(r.integers(n))) for _ in range(50)]
+            ref = make(seed)
+            for _ in range(2):
+                run(ref, ops)
+            got = make(seed)
+            with wp.ScopedCapture() as capture:
+                run(got, ops)
+            graph = capture.graph._metal_graph
+            self.assertIsNone(graph._program)
+            for _ in range(2):
+                wp.capture_launch(capture.graph)
+            for a, b in zip([*got[0], got[1], got[3], got[4]], [*ref[0], ref[1], ref[3], ref[4]], strict=True):
+                np.testing.assert_array_equal(a.numpy(), b.numpy(), err_msg=f"seed {seed}")
 
     def test_is_capturing(self):
         a = wp.zeros(8, dtype=wp.float32)
@@ -587,6 +724,98 @@ class TestMetalRuntime(unittest.TestCase):
                 results.append((keys.numpy()[: k.size], values.numpy()[: k.size]))
             np.testing.assert_array_equal(results[0][0], results[1][0])
             np.testing.assert_array_equal(results[0][1], results[1][1])
+
+    def test_utils_radix_sort_small_matches_multi_pass(self):
+        """Short sorts run in one dispatch (``wp_radix_sort_small``).
+
+        Same stable order as the multi-dispatch passes, including skipped passes (one digit for
+        every key), partial bit ranges and graph replay.
+        """
+        from warp._src import metal_utils  # noqa: PLC0415
+
+        self._force_device_utils()
+        rng = np.random.default_rng(12)
+        gens = {
+            wp.int64: lambda n: rng.integers(-(2**62), 2**62, n, dtype=np.int64),
+            wp.uint64: lambda n: rng.integers(0, 2**12, n, dtype=np.uint64) << np.uint64(40),
+            wp.int32: lambda n: rng.integers(-50, 50, n).astype(np.int32),
+            wp.float32: lambda n: (rng.standard_normal(n) * 1e3).astype(np.float32),
+        }
+
+        def run(key_type, value_type, k, v, small_max, begin_bit=0, end_bit=None, captured=False):
+            saved = metal_utils._RADIX_SMALL_MAX
+            metal_utils._RADIX_SMALL_MAX = small_max
+            try:
+                keys = wp.array(np.concatenate([k, k[::-1]]), dtype=key_type)
+                values = wp.array(np.concatenate([v, v]), dtype=value_type)
+                if captured:
+                    with wp.ScopedCapture() as capture:
+                        wp.utils.radix_sort_pairs(keys, values, k.size, begin_bit, end_bit)
+                    wp.capture_launch(capture.graph)
+                else:
+                    wp.utils.radix_sort_pairs(keys, values, k.size, begin_bit, end_bit)
+                return keys.numpy()[: k.size], values.numpy()[: k.size]
+            finally:
+                metal_utils._RADIX_SMALL_MAX = saved
+
+        for key_type, gen in gens.items():
+            for value_type in (wp.int32, wp.int64):
+                for n in (1, 2, 31, 256, 257, 1000, 2048):
+                    k = gen(n)
+                    k[: n // 3] = k[n // 3 : 2 * (n // 3)]  # duplicates exercise stability
+                    v = np.arange(n, dtype=wp.dtype_to_numpy(value_type))
+                    small = run(key_type, value_type, k, v, 2048, captured=n == 1000)
+                    multi = run(key_type, value_type, k, v, 0)
+                    np.testing.assert_array_equal(small[0].view(np.uint8), multi[0].view(np.uint8))
+                    np.testing.assert_array_equal(small[1], multi[1])
+                    order = np.argsort(k, kind="stable")
+                    np.testing.assert_array_equal(small[1], v[order])
+        k = rng.integers(-(2**31), 2**31, 1500, dtype=np.int64).astype(np.int32)
+        v = np.arange(k.size, dtype=np.int32)
+        for begin_bit, end_bit in ((4, 12), (0, 7), (8, 32), (3, 3)):
+            small = run(wp.int32, wp.int32, k, v, 2048, begin_bit, end_bit)
+            multi = run(wp.int32, wp.int32, k, v, 0, begin_bit, end_bit)
+            np.testing.assert_array_equal(small[0], multi[0])
+            np.testing.assert_array_equal(small[1], multi[1])
+
+    def test_utils_radix_sort_small_edge_cases(self):
+        """Single-dispatch radix sort at the size boundaries (0, 1, 2048 vs 2049 on the multi-pass
+        path), unsigned keys, and float keys with NaN payloads, signed zeros and infinities:
+        bitwise equal to the multi-pass sort."""
+        from warp._src import metal_utils  # noqa: PLC0415
+
+        self._force_device_utils()
+        rng = np.random.default_rng(21)
+
+        def run(key_type, k, v, small_max):
+            saved = metal_utils._RADIX_SMALL_MAX
+            metal_utils._RADIX_SMALL_MAX = small_max
+            try:
+                pad = 2 if k.size == 0 else 0  # Metal arrays need a buffer
+                keys = wp.array(np.concatenate([k, k[::-1], np.zeros(pad, k.dtype)]), dtype=key_type)
+                values = wp.array(np.concatenate([v, v[::-1], np.zeros(pad, v.dtype)]), dtype=wp.int32)
+                metal_utils.radix_sort_pairs(keys, values, k.size, 0, 8 * k.dtype.itemsize)
+                return keys.numpy()[: k.size], values.numpy()[: k.size]
+            finally:
+                metal_utils._RADIX_SMALL_MAX = saved
+
+        specials = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 1e-45, -1e-45, -1.0, 1.0], dtype=np.float32)
+        for n in (0, 1, 2, 2047, 2048, 2049):
+            f = (rng.standard_normal(n) * 10).astype(np.float32)
+            f[rng.integers(0, max(n, 1), n // 2)] = specials[rng.integers(0, specials.size, n // 2)]
+            if n > 2:
+                f.view(np.uint32)[:2] = (0xFFC00001, 0x7F800001)  # NaNs with payloads, both signs
+            cases = {
+                wp.float32: f,
+                wp.uint32: rng.integers(0, 2**32, n, dtype=np.uint64).astype(np.uint32),
+                wp.uint64: rng.integers(0, 2**63, n, dtype=np.uint64) * np.uint64(2) + np.uint64(1),
+            }
+            v = np.arange(n, dtype=np.int32)
+            for key_type, k in cases.items():
+                small = run(key_type, k, v, 2048)
+                multi = run(key_type, k, v, 0)
+                np.testing.assert_array_equal(small[0].view(np.uint8), multi[0].view(np.uint8), err_msg=f"n={n}")
+                np.testing.assert_array_equal(small[1], multi[1], err_msg=f"n={n}")
 
     def test_utils_segmented_sort(self):
         self._force_device_utils()
