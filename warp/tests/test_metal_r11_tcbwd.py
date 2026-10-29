@@ -6,8 +6,9 @@
 A backward kernel whose factors are in the cooperative range (24..88) runs in
 the cooperative tile model like its forward: the fused threadgroup-resident
 reverse (``wp_tile_adjchol_res``) for a top-level load -> cholesky -> store
-chain up to N = 64, the by-value cooperative helpers (``wp_tile_adjchol_coop``
-/ ``wp_tile_adjlsolve_coop``) otherwise. Cooperative kernels replicate the
+chain (factor resident too up to N = 64; above, private factor and the duals in
+the factorization scratch), the by-value cooperative helpers
+(``wp_tile_adjchol_coop`` / ``wp_tile_adjlsolve_coop``) otherwise. Cooperative kernels replicate the
 body across the 32 lanes, so kernels with non-idempotent side effects
 (atomics) stay serial. Each test compares values and gradients with CPU in a
 subprocess and checks which lowering the artifact used.
@@ -64,14 +65,14 @@ _COMMON = textwrap.dedent(
 @unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
 class TestMetalR11TileCholBackward(unittest.TestCase):
     def test_cholesky_reverse_cooperative_matches_cpu(self):
-        # N <= 64: fused threadgroup-resident reverse; 72 / 88: by-value
-        # cooperative helpers with L read from the private copy. N = 88 failed
-        # before ("Compute function exceeds available stack space").
+        # N <= 64: fused reverse with a resident factor; 72 / 88: fused
+        # reverse with the private factor, duals in the factorization scratch.
+        # N = 88 failed before ("Compute function exceeds available stack space").
         snippet = _COMMON + textwrap.dedent(
             """
             for n, helper in ((24, "wp_tile_adjchol_res_24"), (33, "wp_tile_adjchol_res_33"),
-                              (64, "wp_tile_adjchol_res_64"), (72, "wp_tile_adjchol_coop_pl_72"),
-                              (88, "wp_tile_adjchol_coop_pl_88")):
+                              (64, "wp_tile_adjchol_res_64"), (72, "wp_tile_adjchol_res_pl_72"),
+                              (88, "wp_tile_adjchol_res_pl_88")):
                 rng = np.random.default_rng(n)
                 k = make_chol(n)
                 res = run_chol(k, spd(rng, 3, n), rng.standard_normal((3, n, n)).astype(np.float32))

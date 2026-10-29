@@ -20908,11 +20908,29 @@ def _generate_msl_kernel_uncached(
         pre_coop_chol_n = _coop_reverse_n
     # Fused threadgroup-resident Cholesky reverse: both duals in one
     # ``_REV_SMEM_NAME`` buffer next to the factor (two N*N buffers in all).
+    # Above N = 64 two N*N buffers do not fit: the duals then share the
+    # by-value factorization's scratch (``_rev_shared``), which is free once
+    # the replay is done; the buffer is zeroed at the first gather instead
+    # of at kernel start, and the factor stays private.
     rev_duals: dict[str, int] = {}
-    if _coop_reverse_n and 2 * _coop_reverse_n * _coop_reverse_n <= _COOP_TG_FLOATS:
+    _rev_shared = False
+    _rev_zeroed: list[bool] = []
+    if _coop_reverse_n:
         _rev_plan = _plan_cholesky_reverse_duals(forward_lines)
         if _rev_plan is not None:
-            rev_duals = {d: _coop_reverse_n for d in _rev_plan if d is not None}
+            if 2 * _coop_reverse_n * _coop_reverse_n <= _COOP_TG_FLOATS:
+                rev_duals = {d: _coop_reverse_n for d in _rev_plan if d is not None}
+            else:
+                _first_gather = min(
+                    i
+                    for i, raw in enumerate(forward_lines)
+                    if (m := _ADJ_TILE_ARRAY_PAT.match(raw.split("//", 1)[0])) is not None
+                    and m.group("op") == "tile_store"
+                    and _split_top_level_args(m.group("args"))[-1].strip() == _rev_plan[0]
+                )
+                if not any("wp::tile_cholesky" in raw.split("//", 1)[0] for raw in forward_lines[_first_gather:]):
+                    rev_duals = {d: _coop_reverse_n for d in _rev_plan if d is not None}
+                    _rev_shared = True
     for raw in forward_lines if coop_block_n == 0 and not _serial_reverse else ():
         for m in _chol_pat_pre.finditer(raw):
             args = [a.strip() for a in m.group(1).split(",")]
@@ -20971,7 +20989,7 @@ def _generate_msl_kernel_uncached(
     # A cooperative reverse keeps every tile private (its helpers read the
     # replicated private copies; ``_linalg_operands`` rejects resident tiles),
     # except the factor of the fused reverse (``rev_duals``).
-    if is_coop_kernel and _threadgroup_tiles_enabled() and (not _coop_reverse_n or rev_duals):
+    if is_coop_kernel and _threadgroup_tiles_enabled() and (not _coop_reverse_n or (rev_duals and not _rev_shared)):
         # The by-value ``cholesky_coop`` path still needs its own scratch
         # for any tile that stays private, so reserve that first.
         _rev_floats = _coop_reverse_n * _coop_reverse_n if rev_duals else 0
@@ -21871,6 +21889,16 @@ def _generate_msl_kernel_uncached(
                     )
                     _tgt = f"{grad_name}[{_rs[0]}]"
                     _w = f"{_REV_SMEM_NAME}[_ag_e]"
+                    if _rev_shared and op == "tile_store" and not _rev_zeroed:
+                        # Shared scratch: zero it once the replay is done
+                        # (the duals' initial value), before the first gather.
+                        _rev_zeroed.append(True)
+                        body_lines.append(
+                            _finalize(
+                                f"{indent}{{ threadgroup_barrier(metal::mem_flags::mem_threadgroup); "
+                                f"for (int _ag_e = (int)_coop_lane; _ag_e < {rows * cols}; _ag_e += 32) {_w} = 0.0f; }}"
+                            )
+                        )
                     _act = (
                         f"wp_adj_accum(&{_tgt}, {_w});"
                         if op == "tile_load"
@@ -23104,13 +23132,20 @@ def _generate_msl_kernel_uncached(
             coop_prelude.insert(0, f"    threadgroup float wp_tile_adj_smem[{coop_chol_n * coop_chol_n}];")
         # Duals of the fused Cholesky reverse: start at zero like the
         # private duals they replace, whose declarations are dead.
-        if rev_duals:
+        if rev_duals and _rev_shared:
+            if not any("wp_tile_chol_smem" in ln for ln in body_lines):
+                raise MetalCodegenError(
+                    f"Kernel {adj.fun_name!r}: the fused Cholesky reverse found no factorization scratch"
+                )
+            coop_prelude.append(f"    threadgroup float* {_REV_SMEM_NAME} = wp_tile_chol_smem;")
+        elif rev_duals:
             _rn = next(iter(rev_duals.values())) ** 2
             coop_prelude.insert(0, f"    threadgroup float {_REV_SMEM_NAME}[{_rn}];")
             coop_prelude += [
                 f"    for (uint _rv_e = _coop_lane; _rv_e < {_rn}u; _rv_e += 32u) {_REV_SMEM_NAME}[_rv_e] = 0.0f;",
                 "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
             ]
+        if rev_duals:
             _dual_decl = re.compile(
                 r"^\s*wp_tile_\w+ (" + "|".join(re.escape(d) for d in rev_duals) + r") = wp_tile_\w+\(\);\s*$"
             )
