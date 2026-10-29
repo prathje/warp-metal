@@ -8718,15 +8718,31 @@ _COOP_ATOMIC_LHS_PAT = re.compile(r"^\s*(?:if\s*\([^;]*\)\s*)?(var_\w+)(?:\.c\[[
 _COOP_BROADCAST_TYPES = frozenset({"float", "int", "uint", "half", "short", "ushort"})
 
 
+_COOP_TILE_FILL_LHS_PAT = re.compile(r"^\s*do\s*\{.*?\b(var_\w+)\.c\[[^\]]*\]\s*=[^=]")
+_COOP_TILE_DECL_PAT = r"^\s*wp_tile_(\d+)x(\d+)_(\w+)\s+{var}\s*;"
+
+
+def _coop_var_is_read(var: str, text: str) -> bool:
+    """Whether ``var`` is read anywhere in ``text`` (not only declared or assigned)."""
+    n_all = len(re.findall(rf"\b{var}\b", text))
+    # Plain and element writes, including initialized declarations
+    # (``float var_1__0 = float(0);`` for an inlined ``@wp.func`` local).
+    n_writes = len(re.findall(rf"\b{var}(?:\.c\[[^\]]*\])?\s*=(?!=)", text))
+    n_bare_decls = len(re.findall(rf"^\s*(?:const\s+)?\w+\s+{var}\s*;", text, re.M))
+    return n_all > n_writes + n_bare_decls
+
+
 def _coop_lane0_atomics(body_lines: list[str], kernel_name: str) -> list[str]:
     """Run each read-modify-write atomic of a cooperative kernel on lane 0 only.
 
     All 32 lanes of a cooperative tile kernel execute the scalar body
     redundantly, so an unguarded ``atomic_add`` landed 32 times (and
     ``atomic_cas`` / ``atomic_exch`` handed each lane a different old value).
-    The statement is guarded by ``_coop_lane == 0u``; a returned value the
-    body reads is broadcast from lane 0 (lanes are converged here: the body
-    has no lane-dependent control flow). Shapes this cannot rewrite raise.
+    The statement is guarded by ``_coop_lane == 0u`` and the value it
+    assigns (a scalar, or every element of the previous-value tile of a
+    ``tile_atomic_add``) is broadcast from lane 0 (lanes are converged here:
+    the body has no lane-dependent control flow). Shapes this cannot
+    rewrite raise.
     """
     text = "\n".join(body_lines)
     out: list[str] = []
@@ -8743,22 +8759,34 @@ def _coop_lane0_atomics(body_lines: list[str], kernel_name: str) -> list[str]:
         indent = ln[: len(ln) - len(ln.lstrip())]
         out.append(f"{indent}if (_coop_lane == 0u) {{ {stripped} }}")
         m = _COOP_ATOMIC_LHS_PAT.match(ln)
-        if m is None:
+        tile_m = None if m is not None else _COOP_TILE_FILL_LHS_PAT.match(ln)
+        if m is None and tile_m is None:
             continue
-        var = m.group(1)
-        uses = len(re.findall(rf"\b{var}\b", text))
-        decl = re.search(rf"^\s*(?:const\s+)?(\w+)\s+{var}\s*(?:=[^;]*)?;", text, re.M)
-        n_decl = 1 if decl else 0
-        n_assign = len(re.findall(rf"\b{var}(?:\.c\[[^\]]*\])?\s*=[^=]", text))
-        if uses <= n_decl + n_assign:
-            continue  # previous value never read
-        if decl is None or decl.group(1) not in _COOP_BROADCAST_TYPES or ".c[" in m.group(0):
+        var = (m or tile_m).group(1)
+        # Broadcast whenever the type allows it (one SIMD shuffle; no need
+        # to prove the value unread). Only an unbroadcastable value that is
+        # read raises.
+        if tile_m is not None:
+            tdecl = re.search(_COOP_TILE_DECL_PAT.format(var=var), text, re.M)
+            if tdecl is not None and tdecl.group(3) in _COOP_BROADCAST_TYPES:
+                n = int(tdecl.group(1)) * int(tdecl.group(2))
+                out.append(
+                    f"{indent}for (int _cb_i = 0; _cb_i < {n}; ++_cb_i) "
+                    f"{var}.c[_cb_i] = metal::simd_broadcast({var}.c[_cb_i], (ushort)0);"
+                )
+                continue
+        else:
+            decl = re.search(rf"^\s*(?:const\s+)?(\w+)\s+{var}\s*(?:=[^;]*)?;", text, re.M)
+            if decl is not None and decl.group(1) in _COOP_BROADCAST_TYPES and ".c[" not in m.group(0):
+                out.append(f"{indent}{var} = metal::simd_broadcast({var}, (ushort)0);")
+                continue
+        if _coop_var_is_read(var, text):
             raise MetalCodegenError(
                 f"Kernel '{kernel_name}': the value returned by the atomic statement {stripped[:120]!r} of a "
                 "cooperative tile kernel is read, and its type cannot be broadcast from lane 0"
             )
-        out.append(f"{indent}{var} = metal::simd_broadcast({var}, (ushort)0);")
     return out
+
 
 # --- Cooperative load/store: kept for future use --------------------
 # Tried in commit 02bfba9e and 38f74e5d. At the sizes we currently
@@ -22551,6 +22579,14 @@ def _generate_msl_kernel_uncached(
             for ln in body_lines
         ]
         body_lines = _coop_lane0_atomics(body_lines, adj.fun_name)
+        # A ``@wp.func_native`` snippet is an opaque helper in the header:
+        # an atomic inside it would still run on all 32 lanes.
+        for snip in {m.group(1) for ln in body_lines for m in _NATIVE_SNIPPET_REF_PAT.finditer(ln)}:
+            if re.search(r"atomic", _NATIVE_SNIPPET_DEFS.get(snip, ""), re.I):
+                raise MetalCodegenError(
+                    f"Kernel '{adj.fun_name}': the native snippet {snip!r} uses atomics, which a cooperative "
+                    "tile kernel would apply once per lane (32 times)"
+                )
 
     # ``bool_local = arr;`` — Warp >= 1.18 lowers short-circuit ``and``/``or``
     # (e.g. ``if row_counts and row >= 0:`` in ``warp.sparse.bsr_row_index``)

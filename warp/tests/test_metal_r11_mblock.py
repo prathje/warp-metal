@@ -236,5 +236,86 @@ class TestMetalR11MultiBlock(unittest.TestCase):
             _run_metal(self, snippet, native)
 
 
+    def test_cooperative_atomic_return_values_reach_every_lane(self):
+        # The lanes that skip the atomic need its previous value from lane 0:
+        # an inlined ``@wp.func`` local (declared with an initializer) and the
+        # previous-value tile of ``tile_atomic_add`` were left unbroadcast, so
+        # lanes 1..31 stored stale / uninitialized values.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            N = 27
+            NW = 3
+
+            @wp.func
+            def f_add_ret(a: wp.array[float], i: int, v: float) -> float:
+                o = wp.atomic_add(a, i, v)
+                return o + v
+
+            def make(tag):
+                @wp.kernel(module=f"r11_mblock_ret_{tag}_{int(wp.config.metal_native_dispatch)}",
+                           enable_backward=False)
+                def k(M: wp.array3d[float], y: wp.array2d[float], af: wp.array[float], o: wp.array[float],
+                      at: wp.array2d[float], ot: wp.array2d[float]):
+                    w = wp.tid()
+                    L = wp.tile_cholesky(wp.tile_load(M[w], shape=(N, N)))
+                    o[w] = f_add_ret(af, w, L[0, 0])
+                    x = wp.tile_cholesky_solve(L, wp.tile_load(y[w], shape=(N,)))
+                    old = wp.tile_atomic_add(at[w], x)
+                    wp.tile_store(ot[w], old)
+                return k
+
+            rng = np.random.default_rng(3)
+            Mn = np.stack([spd(rng, N) for _ in range(NW)])
+            yn = rng.standard_normal((NW, N)).astype(np.float32)
+
+            def launch(k, dev):
+                outs = [wp.full(NW, 2.0, dtype=float, device=dev), wp.zeros(NW, dtype=float, device=dev),
+                        wp.full((NW, N), 3.0, dtype=float, device=dev), wp.zeros((NW, N), dtype=float, device=dev)]
+                wp.launch_tiled(k, dim=NW, inputs=[wp.array(Mn, device=dev), wp.array(yn, device=dev)], outputs=outs,
+                                block_dim=32, device=dev)
+                return [o.numpy() for o in outs]
+
+            r = run_variants(make, launch)
+            for name in ("tg", "priv"):
+                for i, (got, ref) in enumerate(zip(r[name], r["cpu"])):
+                    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5, err_msg=f"{name} {i}")
+            """
+        )
+        for native in (True, False):
+            _run_metal(self, snippet, native)
+
+    def test_native_snippet_atomic_in_cooperative_kernel_raises(self):
+        # A ``func_native`` helper is opaque to the lane-0 rewrite: raise
+        # instead of applying its atomic 32 times.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            from warp._src.codegen_metal import MetalCodegenError
+
+            N = 27
+
+            @wp.func_native("wp::atomic_add(&a.data[i], v);")
+            def nat_add(a: wp.array[float], i: int, v: float): ...
+
+            @wp.kernel(module=f"r11_mblock_native_{int(wp.config.metal_native_dispatch)}", enable_backward=False)
+            def k(M: wp.array3d[float], af: wp.array[float]):
+                w = wp.tid()
+                L = wp.tile_cholesky(wp.tile_load(M[w], shape=(N, N)))
+                nat_add(af, w, L[0, 0])
+
+            M = wp.array(np.stack([spd(np.random.default_rng(4), N)]), device="metal:0")
+            af = wp.zeros(1, dtype=float, device="metal:0")
+            try:
+                wp.launch_tiled(k, dim=1, inputs=[M], outputs=[af], block_dim=32, device="metal:0")
+                wp.synchronize()
+            except MetalCodegenError as e:
+                assert "native snippet" in str(e), e
+            else:
+                raise AssertionError("expected MetalCodegenError")
+            """
+        )
+        for native in (True, False):
+            _run_metal(self, snippet, native)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
