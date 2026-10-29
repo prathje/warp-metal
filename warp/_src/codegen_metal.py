@@ -13875,13 +13875,13 @@ _TILE_UPPER_SOLVE_INPLACE_PAT = re.compile(r"\btile_upper_solve_inplace\s*\(([^)
 # ``adj_tile_store`` / ``adj_address`` are lowered lane-safely (lane-strided /
 # lane 0) and are not listed.
 _COOP_REVERSE_UNSAFE_PAT = re.compile(
-    r"\bwp::(?:\w*atomic\w*|\w*store\w*|\w*print\w*|\w*scatter\w*|adj_tile_load_\w+|adj_array\w*|adj_view\w*|"
+    r"\bwp::(?:\w*atomic\w*|\w*store\w*|\w*scatter\w*|adj_tile_load_\w+|adj_array\w*|adj_view\w*|"
     r"adj_index\w*|adj_lookup\w*|\w*hash_grid\w*|\w*mesh_\w*|\w*bvh_\w*|\w*volume_\w*|\w*texture\w*)\s*[<(]"
 )
 # In a forward body plain stores of the replicated values are idempotent, and
-# so are atomic min / max / and / or; accumulating or exchanging atomics and
-# prints are not.
-_COOP_FORWARD_UNSAFE_PAT = re.compile(r"\bwp::(?:\w*atomic_(?:add|sub|inc|dec|xor|cas|exch)\w*|\w*print\w*)\s*[<(]")
+# so are atomic min / max / and / or; accumulating or exchanging atomics are
+# not. (Prints are compiled out on Metal.)
+_COOP_FORWARD_UNSAFE_PAT = re.compile(r"\bwp::\w*atomic_(?:add|sub|inc|dec|xor|cas|exch)\w*\s*[<(]")
 _ADJ_TILE_IO_PAT = re.compile(r"\bwp::adj_tile_(?:load|store)\s*\(([^)]*)\)")
 
 
@@ -13889,7 +13889,7 @@ def _coop_replicable(lines: list[str], tile_var_vec_n: dict[str, int], adjoint: 
     """Whether a body can run replicated in the 32 lanes of a cooperative
     (``tile_cholesky``) kernel: every lane executes it with the same values,
     so a non-idempotent side effect would apply 32 times. A forward body may
-    store but not use atomics; a backward body may only have the lane-safe
+    store but not accumulate atomically; a backward body may only have the lane-safe
     tile gradient gathers / scatters and scalar array gradients."""
     for raw in lines:
         code = raw.split("//", 1)[0]
