@@ -27259,7 +27259,10 @@ def launch_metal_kernel_native(
             grid_x = grid_x * 32
             grid = (grid_x, grid_y, grid_z)
             tg = (32, 1, 1)
-        if artifact.needs_init_barrier and grid_y * grid_z > 1:
+        # Not for cooperative kernels: their 32 lanes must stay one
+        # threadgroup per (x, y, z) item (lane id, shared tiles); native
+        # dispatch emits no init prologue, so nothing needs the reshape.
+        elif artifact.needs_init_barrier and grid_y * grid_z > 1:
             if grid_y * grid_z <= 1024:
                 tg = (1, grid_y, grid_z)
             # else: keep default tg and accept potential race (matches MLX path's behaviour).
@@ -28087,6 +28090,17 @@ def _launch_metal_kernel(
         grid_x = grid_x * 32
         grid = (grid_x, grid_y, grid_z)
         tg = (32, 1, 1)
+        if artifact.needs_init_barrier and grid_y * grid_z > 1:
+            # The init-barrier reshape below would split the 32 lanes of a
+            # cooperative item across threadgroups. Without a prologue
+            # (non-atomic outputs bind in place) it is not needed; with one,
+            # the seed cannot be ordered against the other items' writes.
+            if any(n.endswith("__init") for n in artifact.input_names) or artifact.init_shadow_packed_outputs:
+                raise MetalCodegenError(
+                    f"Kernel '{kernel.key}' uses cooperative tiles with seeded atomic outputs on a "
+                    f"multi-dimensional launch (dim={dim}), which the MLX dispatch path cannot order; "
+                    "enable native dispatch (warp.config.metal_native_dispatch / WARP_METAL_NATIVE_DISPATCH=1)."
+                )
 
     # Kernels with an output-init prologue need every thread that shares
     # a worldid (the y/z grid axes) to be in the same threadgroup so the
@@ -28095,7 +28109,7 @@ def _launch_metal_kernel(
     # threadgroup, capped at the Apple GPU's 1024 max-threads-per-
     # threadgroup limit. Falls back to the default tg (with a logged
     # warning) when the per-world thread count exceeds the limit.
-    if artifact.needs_init_barrier and grid_y * grid_z > 1:
+    if artifact.needs_init_barrier and grid_y * grid_z > 1 and artifact.coop_chol_n == 0:
         if grid_y * grid_z <= 1024:
             tg = (1, grid_y, grid_z)
         else:
