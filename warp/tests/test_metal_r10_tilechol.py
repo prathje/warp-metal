@@ -504,32 +504,38 @@ class TestMetalR10TileChol(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=600)
 
-    def test_tile_lower_solve_in_cooperative_kernel_is_loud(self):
+    def test_tile_lower_solve_in_cooperative_kernel_matches_cpu(self):
         # A tile_cholesky in the cooperative range (N in [24, 88]) puts the
-        # forward kernel in the cooperative model, which has no out-of-place
-        # triangular solve: it must raise, never compute a wrong value.
+        # kernel in the cooperative (32-lane) model. r10 raised for the
+        # out-of-place triangular solve there; since r11 the serial helper
+        # runs on the lane-replicated private tiles (forward), and the
+        # reverse is cooperative. Values and gradients must match CPU.
         snippet = _COMMON + textwrap.dedent(
             """
-            from warp._src.codegen_metal import MetalCodegenError
-
             @wp.kernel(module="unique")
             def k(a: wp.array3d(dtype=float), y: wp.array2d(dtype=float), z: wp.array2d(dtype=float)):
                 i = wp.tid()
                 lt = wp.tile_cholesky(wp.tile_load(a[i], shape=(24, 24)))
                 wp.tile_store(z[i], wp.tile_lower_solve(lt, wp.tile_load(y[i], shape=(24,))))
 
-            dev = "metal:0"
             rng = np.random.default_rng(8)
-            a = wp.array(spd(rng, 2, 24), device=dev)
-            y = wp.array(rng.standard_normal((2, 24)).astype(np.float32), device=dev)
-            z = wp.zeros((2, 24), dtype=float, device=dev)
-            try:
-                wp.launch_tiled(k, dim=2, inputs=[a, y], outputs=[z], device=dev, block_dim=64)
-                wp.synchronize()
-            except MetalCodegenError as e:
-                assert "serial tile model" in str(e), e
-            else:
-                raise AssertionError("tile_lower_solve ran in a cooperative Metal kernel")
+            a0 = spd(rng, 2, 24)
+            y0 = rng.standard_normal((2, 24)).astype(np.float32)
+            w0 = rng.standard_normal((2, 24)).astype(np.float32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                a = wp.array(a0, device=dev, requires_grad=True)
+                y = wp.array(y0, device=dev, requires_grad=True)
+                z = wp.zeros((2, 24), dtype=float, device=dev, requires_grad=True)
+                tape = wp.Tape()
+                with tape:
+                    wp.launch_tiled(k, dim=2, inputs=[a, y], outputs=[z], device=dev, block_dim=64)
+                tape.backward(grads={z: wp.array(w0, device=dev)})
+                res[dev] = (z.numpy(), a.grad.numpy(), y.grad.numpy())
+            if k._metal_artifact.coop_chol_n != 24:
+                raise AssertionError("forward kernel is not cooperative")
+            for q, what in enumerate(("z", "dA", "dy")):
+                close(res["metal:0"][q], res["cpu"][q], what)
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
