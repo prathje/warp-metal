@@ -542,6 +542,31 @@ class TestMetalR11Silent(unittest.TestCase):
         )
         _run_metal(self, snippet, True)
 
+    def test_explicit_lane_dim_lane_from_second_tid_call(self):
+        # The lane is read through a second ``wp.tid()`` unpacking.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            N = 4
+
+            @wp.kernel(module=f"r11s_two_tid_{TAG}", enable_backward=False)
+            def k(x: wp.array2d[float], o: wp.array2d[float]):
+                w, _u = wp.tid()
+                t = wp.tile_load(x[w], shape=(N,))
+                _v, lane = wp.tid()
+                o[w, lane] = float(lane) + x[w, 0]
+
+            def launch(dev):
+                x = wp.array(np.arange(2 * N, dtype=np.float32).reshape(2, N) + 1.0, device=dev)
+                o = wp.zeros((2, 32), device=dev)
+                wp.launch(k, dim=(2, 32), inputs=[x], outputs=[o], block_dim=32, device=dev)
+                return [o.numpy()]
+
+            compare(launch)
+            """
+        )
+        for native in (True, False):
+            _run_metal(self, snippet, native)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

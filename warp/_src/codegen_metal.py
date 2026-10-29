@@ -26522,6 +26522,8 @@ def _lane_tid_arity(adj) -> int:
         for ln in block.body_forward
         if not ln.lstrip().startswith("//")
     ]
+    # Every ``wp.tid()`` call: a kernel may unpack it more than once
+    # (``w, _ = wp.tid()`` ... ``_, lane = wp.tid()``).
     for i, ln in enumerate(lines):
         m = _TID_ARGS_PAT.search(ln)
         if m is None:
@@ -26529,9 +26531,10 @@ def _lane_tid_arity(adj) -> int:
         n = int(m.group(1))
         args = [a.strip() for a in m.group(2).split(",")]
         if len(args) < n:
-            return 0
+            continue
         lane = re.compile(rf"\b{re.escape(args[n - 1])}\b")
-        return n if any(lane.search(other) for j, other in enumerate(lines) if j != i) else 0
+        if any(lane.search(other) for j, other in enumerate(lines) if j != i):
+            return n
     return 0
 
 
