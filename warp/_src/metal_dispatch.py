@@ -2572,8 +2572,9 @@ class MetalDispatcher:
         # we'd need to thread per-binding usage through the recording
         # path. Leave that as a follow-up.
         usage = Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite
-        for r in graph._resources:
-            encoder.useResource_usage_(r, usage)
+        if graph._resources:
+            # One call for all of them (a call per resource costs ~0.4 us of host time each).
+            encoder.useResources_count_usage_(graph._resources, len(graph._resources), usage)
         # BVH / mesh buffers reached via descriptor gpuAddresses — the
         # recorded resource list covers those known at record time; this
         # covers ones registered since.
