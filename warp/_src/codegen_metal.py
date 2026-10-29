@@ -21070,6 +21070,10 @@ def _generate_msl_kernel_uncached(
         and _coop_tiles_enabled()
         and _threadgroup_tiles_enabled()
         and any(_TILE_MATMUL_ACC_PAT.search(raw) or _TILE_MATMUL_ASSIGN_PAT.search(raw) for raw in forward_lines)
+        # 1-D launches only: this widens which kernels are cooperative, so keep
+        # it to the shape it was validated on (Featherstone's ``wp.tid()``).
+        and any("builtin_tid1d(" in raw for raw in forward_lines)
+        and not any(re.search(r"\bbuiltin_tid[234]d\s*\(", raw) for raw in forward_lines)
     ):
         is_coop_kernel = True
         pre_coop_chol_n, pre_coop_chol_scalar = _small_coop
