@@ -13088,6 +13088,12 @@ def launch_tiled(*args, **kwargs):
 
     # add trailing dimension
     kwargs["dim"] = [*dim, kwargs["block_dim"]]
+    if device.is_metal:
+        # The Metal launcher folds the implicit lane dim of a tiled launch
+        # (one thread per block, as on CPU) but keeps an explicit one.
+        from warp._src.codegen_metal import tiled_launch_dim  # noqa: PLC0415
+
+        kwargs["dim"] = tiled_launch_dim(kwargs["dim"])
 
     # forward to original launch method
     return launch(*args, **kwargs)
