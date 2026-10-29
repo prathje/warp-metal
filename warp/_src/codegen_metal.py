@@ -9455,6 +9455,79 @@ def _emit_tile_adj_cholesky_coop(n: int, msl_scalar: str, staged: bool) -> str:
     return "\n".join(p)
 
 
+def _emit_tile_adj_cholesky_resident(n: int, msl_scalar: str, l_private: bool) -> str:
+    """Emit ``wp_tile_adjchol_res[_pl]_<N>_<scalar>``: the 32-lane Cholesky
+    reverse with both duals threadgroup-resident (see
+    ``_plan_cholesky_reverse_duals``). ``W`` holds ``adj_L`` on entry and
+    ``adj_A``'s update (``tril`` of ``B``, diagonal halved, strict upper
+    zero) on exit. ``L`` is a threadgroup-resident factor (``Ls``) or, with
+    ``_pl``, the lane-replicated private one.
+
+    Same phases and per-element operation order as
+    :func:`_emit_tile_adj_cholesky_coop`, except phase 1 is done in place:
+    lane ``l`` owns the columns ``j = l, l + 32, ...`` of ``W``, copies
+    column ``j`` of ``adj_L`` into registers and overwrites it with column
+    ``j`` of ``L^T adj_L`` (each column only depends on its own column of
+    ``adj_L``); the upper triangle is then mirrored from the lower one.
+    """
+    T = _tile_type_name(n, n, msl_scalar)
+    s = msl_scalar
+    zero = _sc_zero(s)
+    nn = n * n
+    name = f"wp_tile_adjchol_res{'_pl' if l_private else ''}_{n}_{s}"
+    lsrc = "L.c" if l_private else "Ls"
+    lparam = f"const thread {T}& L" if l_private else f"threadgroup const {s}* Ls"
+    solve = [
+        "    #pragma clang loop unroll(disable)",
+        f"    for (int k = (int)lane; k < {n}; k += 32) {{",
+        f"        for (int i = {n - 1}; i >= 0; --i) {{",
+        f"            {s} acc = W[i * {n} + k];",
+        f"            for (int j = i + 1; j < {n}; ++j) acc -= {lsrc}[j * {n} + i] * W[j * {n} + k];",
+        f"            const {s} d = {lsrc}[i * {n} + i];",
+        f"            W[i * {n} + k] = (d != {zero}) ? acc / d : acc;",
+        "        }",
+        "    }",
+        "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+    ]
+    p = [
+        f"inline void {name}({lparam}, threadgroup {s}* W, uint lane) {{",
+        "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+        "    #pragma clang loop unroll(disable)",
+        f"    for (int j = (int)lane; j < {n}; j += 32) {{",
+        f"        {s} col[{n}];",
+        f"        for (int k = 0; k < {n}; ++k) col[k] = W[k * {n} + j];",
+        f"        for (int i = 0; i < {n}; ++i) {{",
+        f"            {s} acc = {zero};",
+        f"            for (int k = 0; k < {n}; ++k) acc += {lsrc}[k * {n} + i] * col[k];",
+        f"            W[i * {n} + j] = acc;",
+        "        }",
+        "    }",
+        "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+        "    #pragma clang loop unroll(disable)",
+        f"    for (int e = (int)lane; e < {nn}; e += 32) {{",
+        f"        const int r = e / {n}; const int c = e - r * {n};",
+        f"        if (r < c) W[e] = W[c * {n} + r];",
+        "    }",
+        "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+        *solve,
+        "    #pragma clang loop unroll(disable)",
+        f"    for (int e = (int)lane; e < {nn}; e += 32) {{",
+        f"        const int r = e / {n}; const int c = e - r * {n};",
+        f"        if (r < c) {{ const {s} t = W[e]; W[e] = W[c * {n} + r]; W[c * {n} + r] = t; }}",
+        "    }",
+        "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+        *solve,
+        "    #pragma clang loop unroll(disable)",
+        f"    for (int e = (int)lane; e < {nn}; e += 32) {{",
+        f"        const int r = e / {n}; const int c = e - r * {n};",
+        f"        W[e] = (r > c) ? W[e] : ((r == c) ? {_sc_lit(s, 0.5)} * W[e] : {zero});",
+        "    }",
+        "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+        "}",
+    ]
+    return "\n".join(p)
+
+
 def _emit_tile_adj_lower_solve_coop(n: int, k: int, msl_scalar: str, staged: bool) -> str:
     """Emit the 32-lane reverse of ``z = tile_lower_solve(L, y)`` for
     cooperative kernels: ``wp_tile_adjlsolve_coop[_pl]_<N>x<K>_<scalar>``
@@ -10527,6 +10600,7 @@ def _plan_smem_tiles(
     tile_var_vec_n: dict[str, int],
     reserved_floats: int = 0,
     exclude: set[str] | frozenset = frozenset(),
+    reverse: bool = False,
 ) -> tuple[dict[str, tuple[int, int, int, str]], int]:
     """Decide which tile locals can live in threadgroup memory.
 
@@ -10551,6 +10625,12 @@ def _plan_smem_tiles(
 
     Labels in ``exclude`` (sources of folded ``tile_transpose`` views, which
     the translators read as private structs) are never promoted.
+
+    ``reverse`` (a cooperative backward with the fused Cholesky reverse,
+    see ``_plan_cholesky_reverse_duals``) also accepts the factor as
+    ``adj_tile_cholesky``'s ``Out`` (read from the arena) and as the
+    unread value operand of ``adj_tile_store``, and the factorized input
+    as ``adj_tile_cholesky``'s unread ``A`` operand.
     """
     candidates = {
         label
@@ -10630,6 +10710,21 @@ def _plan_smem_tiles(
                 src_label = _label_of(args[-1])
                 if src_label in candidates:
                     _account(src_label, idx, "store_src")
+        if reverse:
+            m = _ADJ_TILE_CHOLESKY_PAT.search(raw)
+            if m is not None:
+                args = [a.strip() for a in m.group(2).split(",")]
+                if len(args) == 11:
+                    if _label_of(args[3]) in candidates:
+                        _account(_label_of(args[3]), idx, "adj_chol_A")
+                    if _label_of(args[4]) in candidates:
+                        _account(_label_of(args[4]), idx, "adj_chol_L")
+            m = _ADJ_TILE_ARRAY_PAT.match(raw.split("//", 1)[0])
+            if m is not None and m.group("op") == "tile_store":
+                args = [a.strip() for a in _split_top_level_args(m.group("args"))]
+                ndim = (len(args) - _ADJ_TILE_ARRAY_FIXED["tile_store"]) // 2
+                if _label_of(args[1 + ndim]) in candidates:
+                    _account(_label_of(args[1 + ndim]), idx, "adj_store_val")
 
     def _fully_accounted(label: str) -> bool:
         """Every occurrence of ``label`` sits in a supported position."""
@@ -10651,11 +10746,15 @@ def _plan_smem_tiles(
         # ``src`` must be a freshly loaded tile whose only consumer is this
         # factorization, and it must be dead afterwards — the factorization
         # overwrites it in place.
-        if roles[src] != {(load_of.get(src, -1), "load_dst"), (idx, "chol_src")}:
+        # (``adj_chol_A`` does not read the tile: see ``reverse``.)
+        src_roles = {(i, r) for i, r in roles[src] if r != "adj_chol_A"}
+        if src_roles != {(load_of.get(src, -1), "load_dst"), (idx, "chol_src")}:
             continue
-        if any(i > idx for i in present[src]):
+        if any(i > idx and (i, "adj_chol_A") not in roles[src] for i in present[src]):
             continue
-        if any(r not in ("chol_dst", "solve_L", "store_src") for _i, r in roles[dst]):
+        if any(
+            r not in ("chol_dst", "solve_L", "store_src", "adj_chol_L", "adj_store_val") for _i, r in roles[dst]
+        ):
             continue
         chains.append([src, dst])
         claimed.update((src, dst))
@@ -11294,6 +11393,13 @@ def _build_kernel_header(source: str) -> str:
         }
     ):
         parts.append(_emit_tile_adj_cholesky_coop(n_, sc_, staged=not pl_))
+    for pl_, n_, sc_ in sorted(
+        {
+            (bool(m.group(1)), int(m.group(2)), m.group(3))
+            for m in re.finditer(r"\bwp_tile_adjchol_res(_pl)?_(\d+)_(\w+)\b", source)
+        }
+    ):
+        parts.append(_emit_tile_adj_cholesky_resident(n_, sc_, l_private=pl_))
     for pl_, n_, k_, sc_ in sorted(
         {
             (bool(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
@@ -13863,6 +13969,69 @@ def _drop_dead_cholesky_reverse(lines: list[str]) -> list[str]:
     return [raw for i, raw in enumerate(lines) if i not in dead]
 
 
+# Threadgroup buffer holding the duals of a fused cooperative Cholesky reverse.
+_REV_SMEM_NAME = "wp_tile_rev_smem"
+
+
+def _plan_cholesky_reverse_duals(lines: list[str]) -> tuple[str, str | None] | None:
+    """``(adj_L, adj_A)`` when a backward body's one ``adj_tile_cholesky``
+    can keep both duals in one threadgroup buffer, else ``None``.
+
+    Holds when, all at the top level of the body (no enclosing loop or
+    block, so each statement runs once and in order): ``adj_L`` is only
+    filled by ``adj_tile_store`` gathers before the call and read by the
+    call; ``adj_A`` (``None`` if nothing reads it) is only written by the
+    call and scattered by ``adj_tile_load`` after it; no
+    ``adj_tile_lower_solve``. The buffer starts at zero (the duals'
+    initial value), takes the gathers, is turned in place from ``adj_L``
+    into ``adj_A``'s update by the fused helper (``adj_A`` was zero, so the
+    update is its value) and is then scattered.
+    """
+    def code(raw: str) -> str:
+        return raw.split("//", 1)[0]
+
+    depth = 0
+    depth_at: list[int] = []
+    for raw in lines:
+        depth_at.append(depth)
+        c = code(raw)
+        depth += c.count("{") - c.count("}")
+    if any(_ADJ_TILE_LOWER_SOLVE_PAT.search(code(raw)) for raw in lines):
+        return None
+    calls = [i for i, raw in enumerate(lines) if _ADJ_TILE_CHOLESKY_PAT.search(code(raw))]
+    if len(calls) != 1 or depth_at[calls[0]] != 0:
+        return None
+    ci = calls[0]
+    m = _ADJ_TILE_CHOLESKY_PAT.search(code(lines[ci]))
+    args = [a.strip() for a in m.group(2).split(",")]
+    if len(args) != 11 or code(lines[ci]).strip() != m.group(0) + ";":
+        return None
+    adj_a, adj_l = args[8], args[9]
+    if args[10] != adj_l or adj_a == adj_l or not adj_a.startswith("adj_") or not adj_l.startswith("adj_"):
+        return None
+    a_used = False
+    for i, raw in enumerate(lines):
+        c = code(raw)
+        if i == ci:
+            continue
+        for name in (adj_l, adj_a):
+            if not re.search(r"\b" + re.escape(name) + r"\b", c):
+                continue
+            ms = _ADJ_TILE_ARRAY_PAT.match(c)
+            if ms is None or depth_at[i] != 0:
+                return None
+            a2 = [a.strip() for a in _split_top_level_args(ms.group("args"))]
+            if a2.count(name) != 1 or a2[-1] != name:
+                return None
+            if name == adj_l and not (ms.group("op") == "tile_store" and i < ci):
+                return None
+            if name == adj_a:
+                if not (ms.group("op") == "tile_load" and i > ci):
+                    return None
+                a_used = True
+    return adj_l, (adj_a if a_used else None)
+
+
 def _coop_reverse_size(lines: list[str], tile_var_dims: dict[str, tuple[int, int, str]]) -> int:
     """The factor size of a backward kernel's ``adj_tile_cholesky`` /
     ``adj_tile_lower_solve`` calls if all of them fit the cooperative
@@ -14158,6 +14327,7 @@ def _translate_tile_intrinsics(
     transpose_views: dict[str, str] | None = None,
     fill_tiles: dict[str, float] | None = None,
     coop_chol_n: int = 0,
+    rev_duals: dict[str, int] | None = None,
 ) -> str:
     if tile_2d_labels is None:
         tile_2d_labels = set()
@@ -15127,6 +15297,18 @@ def _translate_tile_intrinsics(
         if len(args) != 11:
             raise MetalCodegenError(f"MSL codegen: unexpected adj_tile_cholesky arity in {call!r}")
         a_arg, out_arg, adj_a, adj_out = args[3], args[4], args[8], args[9]
+        if rev_duals and adj_out in rev_duals:
+            # Fused threadgroup-resident reverse (``_plan_cholesky_reverse_duals``):
+            # the duals live in the reverse buffer, no private copies.
+            n = rev_duals[adj_out]
+            ol = _lbl(out_arg)
+            if tile_var_dims.get(ol) != (n, n, "float") or tile_var_dims.get(_lbl(a_arg)) != (n, n, "float"):
+                raise MetalCodegenError(f"MSL codegen: adj_tile_cholesky operand shapes disagree in {call!r}")
+            if ol in smem_tiles:
+                return f"wp_tile_adjchol_res_{n}_float({_smem_slot(smem_tiles[ol])}, {_REV_SMEM_NAME}, _coop_lane)"
+            if ol in coldist_tiles or ol in distributed_tiles or tile_var_vec_n.get(ol, 0):
+                raise MetalCodegenError(f"MSL codegen: reverse of tile_cholesky on these tiles is not supported ({call!r})")
+            return f"wp_tile_adjchol_res_pl_{n}_float({out_arg}, {_REV_SMEM_NAME}, _coop_lane)"
         if adj_a == adj_out:
             raise MetalCodegenError(f"MSL codegen: reverse of tile_cholesky with aliased duals ({call!r})")
         (n, n2, scalar), (o1, o2, _sc) = _linalg_operands(
@@ -20720,6 +20902,13 @@ def _generate_msl_kernel_uncached(
     if _coop_reverse_n:
         is_coop_kernel = True
         pre_coop_chol_n = _coop_reverse_n
+    # Fused threadgroup-resident Cholesky reverse: both duals in one
+    # ``_REV_SMEM_NAME`` buffer next to the factor (two N*N buffers in all).
+    rev_duals: dict[str, int] = {}
+    if _coop_reverse_n and 2 * _coop_reverse_n * _coop_reverse_n <= _COOP_TG_FLOATS:
+        _rev_plan = _plan_cholesky_reverse_duals(forward_lines)
+        if _rev_plan is not None:
+            rev_duals = {d: _coop_reverse_n for d in _rev_plan if d is not None}
     for raw in forward_lines if coop_block_n == 0 and not _serial_reverse else ():
         for m in _chol_pat_pre.finditer(raw):
             args = [a.strip() for a in m.group(1).split(",")]
@@ -20776,17 +20965,31 @@ def _generate_msl_kernel_uncached(
     smem_tiles: dict[str, tuple[int, int, int, str]] = {}
     smem_arena_floats = 0
     # A cooperative reverse keeps every tile private (its helpers read the
-    # replicated private copies; ``_linalg_operands`` rejects resident tiles).
-    if is_coop_kernel and _threadgroup_tiles_enabled() and not _coop_reverse_n:
+    # replicated private copies; ``_linalg_operands`` rejects resident tiles),
+    # except the factor of the fused reverse (``rev_duals``).
+    if is_coop_kernel and _threadgroup_tiles_enabled() and (not _coop_reverse_n or rev_duals):
         # The by-value ``cholesky_coop`` path still needs its own scratch
         # for any tile that stays private, so reserve that first.
+        _rev_floats = _coop_reverse_n * _coop_reverse_n if rev_duals else 0
         smem_tiles, smem_arena_floats = _plan_smem_tiles(
             forward_lines,
             tile_var_dims,
             tile_var_vec_n,
-            reserved_floats=pre_coop_chol_n * pre_coop_chol_n,
+            reserved_floats=_rev_floats if rev_duals else pre_coop_chol_n * pre_coop_chol_n,
             exclude=set(transpose_views.values()),
+            reverse=bool(rev_duals),
         )
+        if rev_duals:
+            # A factorization that stayed private still needs the by-value
+            # scratch; everything must fit the 32 KB budget, else keep the
+            # tiles private (scratch + duals = two N*N buffers).
+            _private_chol = any(
+                (m := _SMEM_CHOL_PAT.search(raw.split("//", 1)[0])) is not None and m.group(1) not in smem_tiles
+                for raw in forward_lines
+            )
+            _scratch = pre_coop_chol_n * pre_coop_chol_n if _private_chol else 0
+            if smem_arena_floats + _rev_floats + _scratch > _COOP_TG_FLOATS:
+                smem_tiles, smem_arena_floats = {}, 0
         if not adjoint:
             # Reshape / indexed-load / in-place Cholesky groups (one slot per
             # group, after the chains above).
@@ -20998,6 +21201,7 @@ def _generate_msl_kernel_uncached(
             transpose_views=transpose_views,
             fill_tiles=fill_tiles,
             coop_chol_n=pre_coop_chol_n if is_coop_kernel else 0,
+            rev_duals=rev_duals,
         )
         # Inline subscripts that the address-collapse produced.
         translated = _substitute_subscripts(translated)
@@ -21648,6 +21852,35 @@ def _generate_msl_kernel_uncached(
                     and op in ("tile_load", "tile_store")
                     and not tile_var_vec_n.get(tile_label, 0)
                 )
+                if coop_scatter and adj_tile in rev_duals:
+                    # Dual of the fused Cholesky reverse: gather into / scatter
+                    # from the threadgroup buffer, each element by one lane.
+                    (_rs,) = _tile_grad_slots(
+                        arr_name,
+                        index_args[: ndim - n_off],
+                        index_args[ndim - n_off :],
+                        rows,
+                        cols,
+                        0,
+                        two_d,
+                        rolled=True,
+                    )
+                    _tgt = f"{grad_name}[{_rs[0]}]"
+                    _w = f"{_REV_SMEM_NAME}[_ag_e]"
+                    _act = (
+                        f"wp_adj_accum(&{_tgt}, {_w});"
+                        if op == "tile_load"
+                        else f"{{ {_w} += {_tgt}; {_tgt} = 0.0f; }}"
+                    )
+                    body_lines.append(
+                        _finalize(
+                            f"{indent}{{ threadgroup_barrier(metal::mem_flags::mem_threadgroup); "
+                            f"for (int _ag_e = (int)_coop_lane; _ag_e < {rows * cols}; _ag_e += 32) {{ "
+                            f"const int _ag_i = _ag_e / {cols}; const int _ag_j = _ag_e - _ag_i * {cols}; "
+                            f"if ({_rs[2]}) {_act} }} threadgroup_barrier(metal::mem_flags::mem_threadgroup); }}"
+                        )
+                    )
+                    continue
                 # A single-element tile is a scalar local: lane 0 alone.
                 coop_lane0 = coop_scatter and rows * cols == 1
                 coop_scatter = coop_scatter and rows * cols > 1
@@ -22865,6 +23098,19 @@ def _generate_msl_kernel_uncached(
         # Staging buffer of the cooperative reverse helpers (factor ``L``).
         if any("wp_tile_adj_smem" in ln for ln in body_lines):
             coop_prelude.insert(0, f"    threadgroup float wp_tile_adj_smem[{coop_chol_n * coop_chol_n}];")
+        # Duals of the fused Cholesky reverse: start at zero like the
+        # private duals they replace, whose declarations are dead.
+        if rev_duals:
+            _rn = next(iter(rev_duals.values())) ** 2
+            coop_prelude.insert(0, f"    threadgroup float {_REV_SMEM_NAME}[{_rn}];")
+            coop_prelude += [
+                f"    for (uint _rv_e = _coop_lane; _rv_e < {_rn}u; _rv_e += 32u) {_REV_SMEM_NAME}[_rv_e] = 0.0f;",
+                "    threadgroup_barrier(metal::mem_flags::mem_threadgroup);",
+            ]
+            _dual_decl = re.compile(
+                r"^\s*wp_tile_\w+ (" + "|".join(re.escape(d) for d in rev_duals) + r") = wp_tile_\w+\(\);\s*$"
+            )
+            body_lines = [ln for ln in body_lines if not _dual_decl.match(ln)]
         # Threadgroup-resident tiles live here for their whole lifetime
         # instead of being copied in and out of per-lane private structs.
         if smem_arena_floats > 0:
