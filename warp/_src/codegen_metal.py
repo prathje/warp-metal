@@ -143,6 +143,7 @@ from typing import TYPE_CHECKING, Any
 
 from warp._src import codegen_metal_texture as _mtex
 from warp._src import codegen_metal_outline as _moutline
+from warp._src import codegen_metal_resident as _mres
 from warp._src import codegen_metal_tiles as _mtiles
 from warp._src.codegen_metal_ast import _STRUCT_DUAL_RESET_MARKER
 from warp._src.codegen_metal_ast import Assign as _AstAssign
@@ -11312,6 +11313,8 @@ def _build_kernel_header(source: str) -> str:
         matmul_seen.add((r_, k_, n_, sc_))
     for r_, k_, n_, sc_ in sorted(matmul_seen):
         parts.append(_emit_tile_matmul(r_, k_, n_, sc_))
+    for name in sorted({m.group(0) for m in _mres.MATMUL_HELPER_PAT.finditer(source)}):
+        parts.append(_mres.emit_matmul_helper(name))
     matmul_t_pat = re.compile(r"\bwp_tile_matmul_t(ab|a|b)_(\d+)x(\d+)x(\d+)_(\w+)\b")
     matmul_t_seen: set[tuple[str, int, int, int, str]] = set()
     for m in matmul_t_pat.finditer(source):
@@ -14368,6 +14371,13 @@ def _translate_tile_intrinsics(
         smem_tiles = {}
     if distributed_tiles is None:
         distributed_tiles = {}
+    if smem_tiles and (_mc := _mres.COPY_STMT_PAT.match(line)) is not None and _mc.group(1) in smem_tiles:
+        # Copy between threadgroup-resident tiles (``codegen_metal_resident``):
+        # a no-op when they share a slot.
+        _d, _s = smem_tiles[_mc.group(1)], smem_tiles.get(_mc.group(2))
+        if _s is None or _d[1:] != _s[1:]:
+            raise MetalCodegenError(f"MSL codegen: unsupported resident tile copy {line.strip()!r}")
+        return _mres.copy(_smem_slot(_d), _smem_slot(_s), _d[1] * _d[2]) + ";"
     """Lower ``wp::tile_*`` calls to ``wp_tile_RxC_<scalar>_*`` helper calls.
 
     ``tile_var_dims`` maps each tile local label to ``(rows, cols, msl_scalar)``
@@ -15592,6 +15602,10 @@ def _translate_tile_intrinsics(
         # element tile (which collapses to a scalar local) or a multi-
         # element tile. For multi-element, fill all slots.
         scalar_ctype = scalar_token if scalar_token.startswith("wp::") else f"wp::{scalar_token}"
+        if lhs in smem_tiles:
+            # Threadgroup-resident (``codegen_metal_resident``).
+            _off, s_rows, s_cols, s_sc = smem_tiles[lhs]
+            return _mres.fill(_smem_slot(smem_tiles[lhs]), s_rows * s_cols, _sc_cast(s_sc, value))
         if tile_var_vec_n.get(lhs, 0) > 0:
             # Vec-element fill: lowered by ``codegen_metal_tiles``.
             return None
@@ -15860,6 +15874,22 @@ def _translate_tile_intrinsics(
         if rows != cols:
             return m.group(0)
         n = rows
+        if lhs in smem_tiles:
+            # Threadgroup-resident result (``codegen_metal_resident``).
+            v_label = v_arg[len("var_") :] if v_arg.startswith("var_") else v_arg
+            if v_label in smem_tiles or n == 1 or m_dims[2] != "float":
+                raise MetalCodegenError(f"MSL codegen: unsupported resident tile_diag_add {m.group(0)!r}")
+            if m_label in smem_tiles:
+                m_slot = _smem_slot(smem_tiles[m_label])
+
+                def src_elem(e: str) -> str:
+                    return f"{m_slot}[{e}]"
+            else:
+
+                def src_elem(e: str) -> str:
+                    return f"{m_arg}.c[{e}]"
+
+            return _mres.diag_add(_smem_slot(smem_tiles[lhs]), src_elem, lambda i: f"{v_arg}.c[{i}]", n, "float")
         if n == 1:
             # 1x1 tile collapsed to scalar — diag_add is just ``M + v``.
             return f"var_{lhs} = ({m_arg} + {v_arg})"
@@ -16000,6 +16030,22 @@ def _translate_tile_intrinsics(
         if b_label in transpose_views:
             b_arg = f"var_{transpose_views[b_label]}"
             t_flags += "b"
+        if c_label in smem_tiles:
+            # Threadgroup-resident accumulator (``codegen_metal_resident``):
+            # lane-parallel over C's elements, operands private or resident.
+            if (a_scalar, b_scalar, scalar) != ("float", "float", "float") or (
+                view_aliases is not None and c_label in view_aliases
+            ):
+                raise MetalCodegenError(f"MSL codegen: unsupported resident tile_matmul {m.group(0)!r}")
+            ops = []
+            for arg in (a_arg, b_arg):
+                lb = arg[len("var_") :] if arg.startswith("var_") else arg
+                ops.append(("s", _smem_slot(smem_tiles[lb])) if lb in smem_tiles else ("p", arg))
+            helper = _mres.matmul_helper_name(ops[0][0], ops[1][0], t_flags, rA, kA, nB, scalar)
+            return (
+                f"{helper}({ops[0][1]}, {ops[1][1]}, {_smem_slot(smem_tiles[c_label])}, "
+                f"{alpha_arg}, {beta_arg}, _coop_lane)"
+            )
         if t_flags:
             if a_scalar != scalar or b_scalar != scalar:
                 raise MetalCodegenError(
@@ -21040,6 +21086,36 @@ def _generate_msl_kernel_uncached(
             for _lb, (_off, _r, _c, _sc) in alias_plan.items():
                 smem_tiles[_lb] = (smem_arena_floats + _off, _r, _c, _sc)
             smem_arena_floats += alias_floats
+            if coop_block_n == 0:
+                # Gemm-shaped bodies (Featherstone's ``H = sum J^T M J`` +
+                # Cholesky): accumulators and their consumers in the arena,
+                # serial tile ops lane-parallel (see ``codegen_metal_resident``).
+                def _chol_scratch(res: set[str]) -> int:
+                    # The by-value ``cholesky_coop`` still needs its N*N scratch
+                    # while any in-range factorization stays private.
+                    for raw in forward_lines:
+                        c = raw.split("//", 1)[0]
+                        if "wp::tile_cholesky_inplace" in c:
+                            return pre_coop_chol_n * pre_coop_chol_n
+                        m = _SMEM_CHOL_PAT.search(c)
+                        if m is not None and m.group(1) not in smem_tiles and m.group(1) not in res:
+                            return pre_coop_chol_n * pre_coop_chol_n
+                    return 0
+
+                res_plan, res_floats = _mres.plan(
+                    forward_lines,
+                    tile_var_dims,
+                    tile_var_vec_n,
+                    transpose_views,
+                    exclude=set(smem_tiles) | set(fill_tiles),
+                    floats_free=_COOP_TG_FLOATS - smem_arena_floats,
+                    chol_scratch_floats=_chol_scratch,
+                    coop_min_n=_COOP_CHOL_MIN_N,
+                    coop_max_n=_COOP_CHOL_MAX_N,
+                )
+                for _lb, (_off, _r, _c, _sc) in res_plan.items():
+                    smem_tiles[_lb] = (smem_arena_floats + _off, _r, _c, _sc)
+                smem_arena_floats += res_floats
     tile_ext.smem = smem_tiles
 
     # ---- Quaternion-typed locals --------------------------------------
@@ -23175,6 +23251,12 @@ def _generate_msl_kernel_uncached(
             dead_decls = set()
             for label, (_off, rows, cols, scalar) in smem_tiles.items():
                 dead_decls.add(f"    wp_tile_{rows}x{cols}_{scalar} var_{label};")
+            # Folded transpose views of resident tiles: read through the
+            # source's slot, so their private structs are dead as well.
+            for view, src in transpose_views.items():
+                if src in smem_tiles and view in tile_var_dims:
+                    _vr, _vc, _vs = tile_var_dims[view]
+                    dead_decls.add(f"    wp_tile_{_vr}x{_vc}_{_vs} var_{view};")
             body_lines = [ln for ln in body_lines if ln not in dead_decls]
         body_lines = coop_prelude + body_lines
         # The launcher dispatches cooperative kernels with
