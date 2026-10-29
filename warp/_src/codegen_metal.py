@@ -13997,40 +13997,28 @@ _COOP_REVERSE_UNSAFE_PAT = re.compile(
     r"\bwp::(?:\w*atomic\w*|\w*store\w*|\w*scatter\w*|adj_tile_load_\w+|adj_array\w*|adj_view\w*|"
     r"adj_index\w*|adj_lookup\w*|\w*hash_grid\w*|\w*mesh_\w*|\w*bvh_\w*|\w*volume_\w*|\w*texture\w*)\s*[<(]"
 )
-# In a forward body plain stores of the replicated values are idempotent, and
-# so are atomic min / max / and / or; accumulating or exchanging atomics are
-# not. (Prints are compiled out on Metal.)
-_COOP_FORWARD_UNSAFE_PAT = re.compile(r"\bwp::\w*atomic_(?:add|sub|inc|dec|xor|cas|exch)\w*\s*[<(]")
-# Atomic min / max / and / or: the stored result is idempotent, but each lane
-# gets a different previous value (the first lane sees the original, the
-# others the updated one), so the statement is only replicable when the
-# returned value is never read.
-_COOP_FORWARD_IDEMPOTENT_ATOMIC_PAT = re.compile(r"\bwp::\w*atomic_(?:min|max|and|or)\w*\s*[<(]")
-_COOP_ATOMIC_RESULT_PAT = re.compile(r"^\s*(var_\w+)\s*=\s*wp::\w*atomic_(?:min|max|and|or)\w*\s*[<(]")
 _ADJ_TILE_IO_PAT = re.compile(r"\bwp::adj_tile_(?:load|store)\s*\(([^)]*)\)")
 
 
 def _coop_replicable(lines: list[str], tile_var_vec_n: dict[str, int], adjoint: bool) -> bool:
     """Whether a body can run replicated in the 32 lanes of a cooperative
     (``tile_cholesky``) kernel: every lane executes it with the same values,
-    so a non-idempotent side effect would apply 32 times. A forward body may
-    store but not accumulate atomically; a backward body may only have the lane-safe
-    tile gradient gathers / scatters and scalar array gradients."""
+    so a non-idempotent side effect would apply 32 times. A forward body is
+    always replicable (its atomics run on lane 0, ``_coop_lane0_atomics``); a
+    backward body may only have the lane-safe tile gradient gathers / scatters
+    and scalar array gradients."""
     for raw in lines:
         code = raw.split("//", 1)[0]
         if "wp::" not in code:
             continue
         if not adjoint:
-            if _COOP_FORWARD_UNSAFE_PAT.search(code):
-                return False
-            if _COOP_FORWARD_IDEMPOTENT_ATOMIC_PAT.search(code):
-                m = _COOP_ATOMIC_RESULT_PAT.match(code)
-                if m is None:
-                    return False
-                pat = re.compile(r"\b" + re.escape(m.group(1)) + r"\b")
-                assign = re.compile(r"^\s*" + re.escape(m.group(1)) + r"\s*=[^=]")
-                if any(pat.search(c) and not assign.match(c) for c in (r.split("//", 1)[0] for r in lines)):
-                    return False
+            # Forward bodies: plain stores of the replicated values are
+            # idempotent, prints are compiled out on Metal, and every
+            # read-modify-write atomic (scalar, vector / matrix component,
+            # float16 / 64-bit, tile_atomic_add, cas / exch, min / max / and /
+            # or) runs on lane 0 with its result broadcast
+            # (``_coop_lane0_atomics``), which raises for a shape it cannot
+            # rewrite. So a forward body is always replicable.
             continue
         if _COOP_REVERSE_UNSAFE_PAT.search(code.replace("wp::adj_tile_store(", "wp::adj_tile_io(")):
             return False
@@ -21042,8 +21030,9 @@ def _generate_msl_kernel_uncached(
     # the cooperative range and the body is safe to replicate across lanes
     # (``_coop_reverse_safe``); otherwise it stays serial as before. Any other
     # kernel that the scan below would make cooperative must be safe to
-    # replicate too, or it stays serial (a lane-replicated atomic would apply
-    # 32 times; before r11 it did, forward and backward).
+    # replicate too, or it stays serial (a lane-replicated gradient scatter
+    # would apply 32 times). Forward atomics do not make a kernel serial:
+    # they run on lane 0 with their results broadcast (``_coop_lane0_atomics``).
     if adjoint:
         forward_lines = _drop_dead_cholesky_reverse(forward_lines)
     _linalg_reverse = adjoint and any(_LINALG_REVERSE_PAT.search(raw) for raw in forward_lines)

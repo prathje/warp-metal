@@ -9,8 +9,9 @@ reverse (``wp_tile_adjchol_res``) for a top-level load -> cholesky -> store
 chain (factor resident too up to N = 64; above, private factor and the duals in
 the factorization scratch), the by-value cooperative helpers
 (``wp_tile_adjchol_coop`` / ``wp_tile_adjlsolve_coop``) otherwise. Cooperative kernels replicate the
-body across the 32 lanes, so kernels with non-idempotent side effects
-(atomics) stay serial. Each test compares values and gradients with CPU in a
+body across the 32 lanes: forward atomics run on lane 0 with their results
+broadcast (r11-mblock), backward bodies with non-lane-safe gradient side
+effects stay serial. Each test compares values and gradients with CPU in a
 subprocess and checks which lowering the artifact used.
 """
 
@@ -146,7 +147,7 @@ class TestMetalR11TileCholBackward(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=900)
 
-    def test_cooperative_kernels_with_atomics_stay_serial(self):
+    def test_cooperative_kernels_with_atomics_apply_once(self):
         # Every lane of a cooperative kernel runs the body: before r11 a
         # forward atomic_add and the tile gradient scatter of a backward
         # with tile_cholesky_inplace applied 32 times.
@@ -193,7 +194,7 @@ class TestMetalR11TileCholBackward(unittest.TestCase):
                 same(res["metal:0"][q], res["cpu"][q], what)
             assert res["metal:0"][0][0] == 6.0
             assert np.all(res["metal:0"][3] == 2.0)
-            assert k_atomic._metal_artifact.coop_chol_n == 0
+            assert k_atomic._metal_artifact.coop_chol_n == n  # lane-0 atomics (r11-mblock)
             assert adj_src(k_inplace)[0].coop_chol_n == n  # replicable backward stays cooperative
             """
         )
@@ -203,8 +204,8 @@ class TestMetalR11TileCholBackward(unittest.TestCase):
         # atomic min / max / and / or leave the same memory whether one lane
         # or 32 apply them, but only the first lane gets the original value
         # back: a cooperative kernel that reads the returned value stored the
-        # updated one (CPU 5, Metal 3). Read results keep the kernel serial;
-        # discarded ones stay cooperative.
+        # updated one (CPU 5, Metal 3). Both stay cooperative: the atomic
+        # runs on lane 0 and its result is broadcast (r11-mblock).
         snippet = _COMMON + textwrap.dedent(
             """
             n = 32
@@ -244,7 +245,7 @@ class TestMetalR11TileCholBackward(unittest.TestCase):
             for q, what in enumerate(("L", "m", "mi", "old", "oldi", "L2", "m2")):
                 same(res["metal:0"][q], res["cpu"][q], what)
             assert np.all(res["metal:0"][3] == 5.0) and np.all(res["metal:0"][4] == 7)
-            assert k_used._metal_artifact.coop_chol_n == 0
+            assert k_used._metal_artifact.coop_chol_n == n
             assert k_unused._metal_artifact.coop_chol_n == n
             """
         )
