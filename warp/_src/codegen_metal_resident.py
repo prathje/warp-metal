@@ -25,7 +25,8 @@ promoted only when every statement naming it is one of:
   resident tile) or ``T`` as an operand of a resident ``C``;
 - ``tile_store`` source;
 - ``var_D = var_T`` (both resident);
-- ``tile_diag_add(T, d)`` into a resident ``D`` (``T`` private or resident);
+- ``tile_diag_add(T, d)`` (``T`` and the result ``D`` each private or
+  resident; a private ``D`` from a resident ``T`` is read back by every lane);
 - lower ``tile_cholesky`` input / output in the cooperative range, factored in
   place (both in one slot).
 
@@ -123,8 +124,8 @@ def plan(
     exclude: set[str],
     floats_free: int,
     chol_scratch_floats,
-    coop_min_n: int,
-    coop_max_n: int,
+    chol_min_n: int,
+    chol_max_n: int,
 ) -> tuple[dict[str, tuple[int, int, int, str]], int]:
     """Return ``(plan, floats)``: ``plan[label] = (offset, rows, cols, "float")``
     with offsets from 0 (labels of one slot share it), and the floats used.
@@ -292,7 +293,6 @@ def plan(
                     d, t = tile_var_dims.get(st.dst), tile_var_dims.get(st.src)
                     if d is None or t is None or d != t or d[0] != d[1]:
                         res.discard(st.dst)
-                    if st.dst not in res:
                         res.discard(st.src)
                 elif st.kind == "chol":
                     d, t = tile_var_dims.get(st.dst), tile_var_dims.get(st.src)
@@ -302,7 +302,7 @@ def plan(
                         and d is not None
                         and d == t
                         and d[0] == d[1]
-                        and coop_min_n <= d[0] <= coop_max_n
+                        and chol_min_n <= d[0] <= chol_max_n
                         and alias_ok(st)
                     )
                     if not ok:

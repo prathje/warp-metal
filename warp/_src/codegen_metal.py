@@ -14895,6 +14895,11 @@ def _translate_tile_intrinsics(
         if lhs in smem_tiles and in_label in smem_tiles and smem_tiles[lhs][0] == smem_tiles[in_label][0]:
             off = smem_tiles[lhs][0]
             helper = f"wp_tile_{rows}x{cols}_{msl_scalar}_cholesky_smem"
+            if rows < _COOP_CHOL_MIN_N:
+                # Below the cooperative range the private model runs the
+                # serial helper (``l = a * (1 / ljj)``); the in-place
+                # resident form with that scale is bitwise the same.
+                helper = f"wp_tile_{rows}x{cols}_{msl_scalar}_cholesky_inplace_smem"
             return f"{helper}({_SMEM_ARENA_NAME} + {off}, _coop_lane)"
         if coop_chol_seen is not None and is_coop_kernel and _COOP_CHOL_MIN_N <= rows <= _COOP_CHOL_MAX_N:
             coop_chol_seen.add((rows, msl_scalar))
@@ -15874,6 +15879,19 @@ def _translate_tile_intrinsics(
         if rows != cols:
             return m.group(0)
         n = rows
+        if lhs not in smem_tiles and m_label in smem_tiles:
+            # Resident source, private result (``codegen_metal_resident``):
+            # every lane reads the whole tile, same expression per element.
+            if n == 1 or m_dims[2] != "float":
+                raise MetalCodegenError(f"MSL codegen: unsupported resident tile_diag_add {m.group(0)!r}")
+            m_slot = _smem_slot(smem_tiles[m_label])
+            return (
+                "do { threadgroup_barrier(metal::mem_flags::mem_threadgroup); "
+                f"for (int _da_i = 0; _da_i < {n}; ++_da_i) "
+                f"for (int _da_j = 0; _da_j < {n}; ++_da_j) "
+                f"var_{lhs}.c[_da_i * {n} + _da_j] = {m_slot}[_da_i * {n} + _da_j] "
+                f"+ ((_da_i == _da_j) ? {v_arg}.c[_da_i] : 0.0f); }} while (0)"
+            )
         if lhs in smem_tiles:
             # Threadgroup-resident result (``codegen_metal_resident``).
             v_label = v_arg[len("var_") :] if v_arg.startswith("var_") else v_arg
@@ -20992,6 +21010,11 @@ def _generate_msl_kernel_uncached(
                 if not any("wp::tile_cholesky" in raw.split("//", 1)[0] for raw in forward_lines[_first_gather:]):
                     rev_duals = {d: _coop_reverse_n for d in _rev_plan if d is not None}
                     _rev_shared = True
+    # A forward ``tile_cholesky`` below the cooperative range with a
+    # ``tile_matmul`` in the kernel (small Featherstone articulations):
+    # tentatively cooperative, kept only if the gemm becomes threadgroup-
+    # resident below (the factorization itself stays the serial helper).
+    _small_coop: tuple[int, str] | None = None
     for raw in forward_lines if coop_block_n == 0 and not _serial_reverse else ():
         for m in _chol_pat_pre.finditer(raw):
             args = [a.strip() for a in m.group(1).split(",")]
@@ -21003,6 +21026,8 @@ def _generate_msl_kernel_uncached(
                     is_coop_kernel = True
                     pre_coop_chol_n = max(pre_coop_chol_n, dims[0])
                     pre_coop_chol_scalar = dims[2]
+                elif dims and dims[0] == dims[1] and 1 < dims[0] < _COOP_CHOL_MIN_N and not adjoint:
+                    _small_coop = (dims[0], dims[2])
         for m in _chol_inplace_pat_pre.finditer(raw):
             args = [a.strip() for a in m.group(1).split(",")]
             if len(args) >= 2:
@@ -21038,6 +21063,18 @@ def _generate_msl_kernel_uncached(
                     is_coop_kernel = True
                     pre_coop_chol_n = max(pre_coop_chol_n, L_dims[0])
                     pre_coop_chol_scalar = L_dims[2]
+
+    if (
+        _small_coop is not None
+        and not is_coop_kernel
+        and _coop_tiles_enabled()
+        and _threadgroup_tiles_enabled()
+        and any(_TILE_MATMUL_ACC_PAT.search(raw) or _TILE_MATMUL_ASSIGN_PAT.search(raw) for raw in forward_lines)
+    ):
+        is_coop_kernel = True
+        pre_coop_chol_n, pre_coop_chol_scalar = _small_coop
+    else:
+        _small_coop = None
 
     # ---- Threadgroup-resident tiles -----------------------------------
     # Promote whole tiles into threadgroup memory so the cooperative
@@ -21099,7 +21136,9 @@ def _generate_msl_kernel_uncached(
                             return pre_coop_chol_n * pre_coop_chol_n
                         m = _SMEM_CHOL_PAT.search(c)
                         if m is not None and m.group(1) not in smem_tiles and m.group(1) not in res:
-                            return pre_coop_chol_n * pre_coop_chol_n
+                            d = tile_var_dims.get(m.group(1))
+                            if d is None or _COOP_CHOL_MIN_N <= d[0] <= _COOP_CHOL_MAX_N:
+                                return pre_coop_chol_n * pre_coop_chol_n
                     return 0
 
                 res_plan, res_floats = _mres.plan(
@@ -21110,12 +21149,26 @@ def _generate_msl_kernel_uncached(
                     exclude=set(smem_tiles) | set(fill_tiles),
                     floats_free=_COOP_TG_FLOATS - smem_arena_floats,
                     chol_scratch_floats=_chol_scratch,
-                    coop_min_n=_COOP_CHOL_MIN_N,
-                    coop_max_n=_COOP_CHOL_MAX_N,
+                    chol_min_n=2,
+                    chol_max_n=_COOP_CHOL_MAX_N,
                 )
                 for _lb, (_off, _r, _c, _sc) in res_plan.items():
                     smem_tiles[_lb] = (smem_arena_floats + _off, _r, _c, _sc)
                 smem_arena_floats += res_floats
+    if _small_coop is not None:
+        # Keep the tentative cooperative model only for a resident gemm.
+        _gemm_acc = set()
+        for raw in forward_lines:
+            if (m := _TILE_MATMUL_ACC_PAT.search(raw)) is not None:
+                _mm_args = [a.strip() for a in m.group(1).split(",")]
+                if len(_mm_args) == 8 and _mm_args[5].startswith("var_"):
+                    _gemm_acc.add(_mm_args[5][len("var_") :])
+            elif (m := _TILE_MATMUL_ASSIGN_PAT.search(raw)) is not None:
+                _gemm_acc.add(m.group(1))
+        if not _gemm_acc & set(smem_tiles):
+            is_coop_kernel = False
+            pre_coop_chol_n = 0
+            smem_tiles, smem_arena_floats = {}, 0
     tile_ext.smem = smem_tiles
 
     # ---- Quaternion-typed locals --------------------------------------

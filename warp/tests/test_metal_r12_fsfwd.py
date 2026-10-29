@@ -119,6 +119,38 @@ class TestMetalR12FeatherstoneForward(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=1500)
 
+    def test_featherstone_small_articulations_cooperative(self):
+        # Below the cooperative Cholesky range (N < 24) a kernel with a
+        # tile_matmul becomes cooperative for the resident gemm; the factor
+        # is resident too, with the serial helper's arithmetic (multiply by
+        # 1 / ljj), so results are bitwise the serial model's. A small
+        # Cholesky without a gemm stays serial.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            for nb, nd in ((3, 8), (2, 16), (9, 14), (20, 12), (4, 23)):
+                rng = np.random.default_rng(nb * 100 + nd)
+                b = 3
+                res, srcs = run(fs_factory(nb, nd), fs_inputs(rng, b, nb, nd), [(b, nd, nd), (b, nd, nd)], b)
+                src = srcs["res"]
+                assert "wp_tile_matmulres_" in src, (nb, nd)
+                assert f"wp_tile_{nd}x{nd}_float_cholesky_inplace_smem(" in src, (nb, nd)
+                assert "_coop_lane" not in srcs["priv"], (nb, nd)
+
+            @wp.kernel(module="unique")
+            def k_chol(a: wp.array3d(dtype=float), out: wp.array3d(dtype=float)):
+                i = wp.tid()
+                wp.tile_store(out[i], wp.tile_cholesky(wp.tile_load(a[i], shape=(16, 16))))
+
+            a0 = np.tile(np.eye(16, dtype=np.float32) * 4.0, (2, 1, 1))
+            a = wp.array(a0, device="metal:0")
+            out = wp.zeros_like(a)
+            wp.launch_tiled(k_chol, dim=2, inputs=[a], outputs=[out], device="metal:0", block_dim=64)
+            np.testing.assert_allclose(out.numpy(), a0 / 2.0)
+            assert k_chol._metal_artifact.coop_chol_n == 0
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=900)
+
     def test_large_cholesky_resident_without_scratch(self):
         # load -> cholesky -> store above N = 64: the factor is resident (it
         # was by-value through the N^2 scratch before, ~20-35x slower).
@@ -223,23 +255,23 @@ class TestMetalR12FeatherstoneForward(unittest.TestCase):
         # The reverse replays the forward privately; gradients match CPU.
         snippet = _COMMON + textwrap.dedent(
             """
-            nb, nd = 4, 24
-            rng = np.random.default_rng(1)
-            ins = fs_inputs(rng, 2, nb, nd)
-            k = fs_factory(nb, nd)()
-            res = {}
-            for dev in ("cpu", "metal:0"):
-                arrs = [wp.array(x, device=dev, requires_grad=True) for x in ins]
-                h = wp.zeros((2, nd, nd), dtype=float, device=dev, requires_grad=True)
-                l = wp.zeros((2, nd, nd), dtype=float, device=dev, requires_grad=True)
-                tape = wp.Tape()
-                with tape:
-                    wp.launch_tiled(k, dim=2, inputs=arrs, outputs=[h, l], device=dev, block_dim=64)
-                tape.backward(grads={h: wp.ones_like(h), l: wp.ones_like(l)})
-                res[dev] = [h.numpy(), l.numpy(), arrs[0].grad.numpy(), arrs[1].grad.numpy()]
-            for q, what in enumerate(("H", "L", "dJ", "dM")):
-                same(res["metal:0"][q], res["cpu"][q], what, rtol=2e-4)
-            assert "wp_tile_matmulres_" in k._metal_artifact.source
+            for nb, nd in ((4, 24), (3, 8)):
+                rng = np.random.default_rng(1)
+                ins = fs_inputs(rng, 2, nb, nd)
+                k = fs_factory(nb, nd)()
+                res = {}
+                for dev in ("cpu", "metal:0"):
+                    arrs = [wp.array(x, device=dev, requires_grad=True) for x in ins]
+                    h = wp.zeros((2, nd, nd), dtype=float, device=dev, requires_grad=True)
+                    l = wp.zeros((2, nd, nd), dtype=float, device=dev, requires_grad=True)
+                    tape = wp.Tape()
+                    with tape:
+                        wp.launch_tiled(k, dim=2, inputs=arrs, outputs=[h, l], device=dev, block_dim=64)
+                    tape.backward(grads={h: wp.ones_like(h), l: wp.ones_like(l)})
+                    res[dev] = [h.numpy(), l.numpy(), arrs[0].grad.numpy(), arrs[1].grad.numpy()]
+                for q, what in enumerate(("H", "L", "dJ", "dM")):
+                    same(res["metal:0"][q], res["cpu"][q], what, rtol=2e-4)
+                assert "wp_tile_matmulres_" in k._metal_artifact.source
             """
         )
         _run_with_metal_native(self, snippet, timeout=900)
