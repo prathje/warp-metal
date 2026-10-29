@@ -8712,10 +8712,30 @@ _COOP_CHOL_MAX_N = 88
 # 32 lanes repeat harmlessly with identical operands).
 _COOP_RMW_ATOMIC_PAT = re.compile(
     r"\b(?:atomic_fetch_\w+_explicit|atomic_exchange_explicit|atomic_compare_exchange_\w+|wp_atomic_\w+|"
-    r"wp_f64_atomic_\w+)\s*\("
+    # ``wp_a16_*`` / ``wp_a64_*``: float16 and 64-bit integer atomics (``_rewrite_wide_atomics``).
+    r"wp_f64_atomic_\w+|wp_a16_\w+|wp_a64_\w+)\s*\("
 )
-_COOP_ATOMIC_LHS_PAT = re.compile(r"^\s*(?:if\s*\([^;]*\)\s*)?(var_\w+)(?:\.c\[[^\]]*\])?\s*=[^=]")
+# ``var_X = ...``, or one element of it: ``var_X[k]`` (vector), ``var_X[c][r]``
+# (native matrix), ``var_X.c[i]`` (tile / ``wp_matRxC`` / ``wp_vecN`` struct).
+_COOP_ATOMIC_LHS_PAT = re.compile(r"^\s*(?:if\s*\([^;]*\)\s*)?(var_\w+)((?:\.c)?(?:\[[^\]]*\])*)\s*=[^=]")
 _COOP_BROADCAST_TYPES = frozenset({"float", "int", "uint", "half", "short", "ushort"})
+# 64-bit scalars: broadcast as two 32-bit halves.
+_COOP_BROADCAST_WIDE_TYPES = frozenset({"long", "ulong"})
+# Element scalar of the MSL vector / matrix types a composite atomic result
+# is declared with (``float3``, ``float2x2``, ``int4``, ``wp_vec6_float``,
+# ``wp_mat2x3_float``).
+_COOP_ELEM_TYPE_PATS = (
+    re.compile(r"^(float|int|uint|half|short|ushort)\d(?:x\d)?$"),
+    re.compile(r"^wp_(?:vec\d+|mat\d+x\d+)_(float|int|uint|half|short|ushort)$"),
+)
+
+
+def _coop_elem_scalar(decl_type: str) -> str | None:
+    for pat in _COOP_ELEM_TYPE_PATS:
+        m = pat.match(decl_type)
+        if m is not None:
+            return m.group(1)
+    return None
 
 
 _COOP_TILE_FILL_LHS_PAT = re.compile(r"^\s*do\s*\{.*?\b(var_\w+)\.c\[[^\]]*\]\s*=[^=]")
@@ -8761,6 +8781,13 @@ def _coop_lane0_atomics(body_lines: list[str], kernel_name: str) -> list[str]:
         m = _COOP_ATOMIC_LHS_PAT.match(ln)
         tile_m = None if m is not None else _COOP_TILE_FILL_LHS_PAT.match(ln)
         if m is None and tile_m is None:
+            # Any other shape that assigns a read variable cannot be broadcast.
+            other = re.match(r"^[^;(]*?\b(var_\w+)[^;(=]*=[^=]", ln)
+            if other is not None and _coop_var_is_read(other.group(1), text):
+                raise MetalCodegenError(
+                    f"Kernel '{kernel_name}': cannot broadcast the result of the atomic statement "
+                    f"{stripped[:120]!r} of a cooperative tile kernel from lane 0"
+                )
             continue
         var = (m or tile_m).group(1)
         # Broadcast whenever the type allows it (one SIMD shuffle; no need
@@ -8777,8 +8804,20 @@ def _coop_lane0_atomics(body_lines: list[str], kernel_name: str) -> list[str]:
                 continue
         else:
             decl = re.search(rf"^\s*(?:const\s+)?(\w+)\s+{var}\s*(?:=[^;]*)?;", text, re.M)
-            if decl is not None and decl.group(1) in _COOP_BROADCAST_TYPES and ".c[" not in m.group(0):
+            elem = m.group(2)
+            dtype = decl.group(1) if decl is not None else None
+            if dtype is not None and not elem and dtype in _COOP_BROADCAST_TYPES:
                 out.append(f"{indent}{var} = metal::simd_broadcast({var}, (ushort)0);")
+                continue
+            if dtype is not None and not elem and dtype in _COOP_BROADCAST_WIDE_TYPES:
+                out.append(
+                    f"{indent}{var} = as_type<{dtype}>(metal::simd_broadcast(as_type<uint2>({var}), (ushort)0));"
+                )
+                continue
+            if dtype is not None and elem and _coop_elem_scalar(dtype) is not None:
+                # One component of a vector / matrix atomic (each component is
+                # its own atomic, see ``fold_multidim_atomics``).
+                out.append(f"{indent}{var}{elem} = metal::simd_broadcast({var}{elem}, (ushort)0);")
                 continue
         if _coop_var_is_read(var, text):
             raise MetalCodegenError(

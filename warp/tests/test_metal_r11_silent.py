@@ -452,6 +452,96 @@ class TestMetalR11Silent(unittest.TestCase):
         for native in (True, False):
             _run_metal(self, snippet, native)
 
+    def test_cooperative_composite_atomic_return_values(self):
+        # A cooperative tile_cholesky kernel (N=27) runs its atomics on lane 0;
+        # each component of a vector / matrix atomic's previous value must
+        # reach every lane (they were left uninitialized on lanes 1..31).
+        snippet = _COMMON + textwrap.dedent(
+            """
+            mat23 = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
+            N = 27
+
+            @wp.func
+            def fsub(a: wp.array(dtype=wp.vec3), i: int, v: wp.vec3):
+                o = wp.atomic_sub(a, i, v)
+                return o
+
+            @wp.kernel(module=f"r11s_coop_vec_{TAG}", enable_backward=False)
+            def k(M: wp.array3d[float], av: wp.array[wp.vec3], am: wp.array[wp.mat22], am23: wp.array[mat23],
+                  ai: wp.array[wp.vec4i], asv: wp.array[wp.spatial_vector], a2: wp.array2d[wp.vec3],
+                  ov: wp.array2d[wp.vec3], om: wp.array[wp.mat22], om23: wp.array[mat23], oi: wp.array2d[wp.vec4i],
+                  osv: wp.array[wp.spatial_vector], out: wp.array3d[float]):
+                w = wp.tid()
+                L = wp.tile_cholesky(wp.tile_load(M[w], shape=(N, N)))
+                ov[w, 0] = wp.atomic_add(av, 0, wp.vec3(1.0, 2.0, 3.0))
+                ov[w, 1] = wp.atomic_max(av, 1, wp.vec3(float(w), 0.0, 0.0))
+                ov[w, 2] = fsub(av, 2, wp.vec3(1.0, 1.0, 1.0))
+                ov[w, 3] = wp.atomic_add(a2, 1, 1, wp.vec3(1.0, 1.0, 1.0))
+                om[w] = wp.atomic_add(am, 0, wp.mat22(1.0, 1.0, 1.0, 1.0))
+                om23[w] = wp.atomic_add(am23, 0, mat23(1.0, 1.0, 1.0, 1.0, 1.0, 1.0))
+                oi[w, 0] = wp.atomic_or(ai, 0, wp.vec4i(1, 2, 4, 8))
+                oi[w, 1] = wp.atomic_add(ai, 1, wp.vec4i(1, 1, 1, 1))
+                osv[w] = wp.atomic_add(asv, 0, wp.spatial_vector(1.0, 1.0, 1.0, 1.0, 1.0, 1.0))
+                wp.tile_store(out[w], L)
+
+            nw = 3
+            Mn = np.stack([spd(np.random.default_rng(i), N) for i in range(nw)])
+
+            def launch(dev):
+                ins = [wp.array(Mn, dtype=float, device=dev),
+                       wp.array(np.arange(9, dtype=np.float32).reshape(3, 3), dtype=wp.vec3, device=dev),
+                       wp.array(np.full((1, 2, 2), 5.0, np.float32), dtype=wp.mat22, device=dev),
+                       wp.array(np.full((1, 2, 3), 2.0, np.float32), dtype=mat23, device=dev),
+                       wp.array(np.arange(8, dtype=np.int32).reshape(2, 4) * 16, dtype=wp.vec4i, device=dev),
+                       wp.array(np.ones((1, 6), np.float32), dtype=wp.spatial_vector, device=dev),
+                       wp.array(np.ones((2, 2, 3), np.float32), dtype=wp.vec3, device=dev)]
+                outs = [wp.zeros((nw, 4), dtype=wp.vec3, device=dev), wp.zeros(nw, dtype=wp.mat22, device=dev),
+                        wp.zeros(nw, dtype=mat23, device=dev), wp.zeros((nw, 2), dtype=wp.vec4i, device=dev),
+                        wp.zeros(nw, dtype=wp.spatial_vector, device=dev), wp.zeros((nw, N, N), device=dev)]
+                wp.launch_tiled(k, dim=nw, inputs=ins, outputs=outs, block_dim=32, device=dev)
+                # Componentwise previous values are a permutation across worlds.
+                return [x.numpy() for x in ins[1:]] + [np.sort(x.numpy(), axis=0) for x in outs]
+
+            compare(launch, atol=1e-4)
+            """
+        )
+        for native in (True, False):
+            _run_metal(self, snippet, native)
+
+    def test_cooperative_wide_scalar_atomics_run_once(self):
+        # float16 / int64 atomics lower to ``wp_a16_*`` / ``wp_a64_*`` helpers,
+        # which the lane-0 guard of cooperative kernels did not recognise:
+        # every one of the 32 lanes applied them.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            N = 27
+
+            @wp.kernel(module=f"r11s_coop_wide_{TAG}", enable_backward=False)
+            def k(M: wp.array3d[float], ah: wp.array[wp.float16], al: wp.array[wp.int64], au: wp.array[wp.uint64],
+                  o: wp.array[wp.int64], out: wp.array3d[float]):
+                w = wp.tid()
+                L = wp.tile_cholesky(wp.tile_load(M[w], shape=(N, N)))
+                wp.atomic_add(ah, 0, wp.float16(1.0))
+                wp.atomic_add(al, 0, wp.int64(1))
+                wp.atomic_max(au, 0, wp.uint64(w))
+                o[w] = wp.atomic_add(al, 1, wp.int64(1))
+                wp.tile_store(out[w], L)
+
+            nw = 3
+            Mn = np.stack([spd(np.random.default_rng(i), N) for i in range(nw)])
+
+            def launch(dev):
+                ins = [wp.array(Mn, device=dev), wp.zeros(1, dtype=wp.float16, device=dev),
+                       wp.zeros(2, dtype=wp.int64, device=dev), wp.zeros(1, dtype=wp.uint64, device=dev)]
+                outs = [wp.zeros(nw, dtype=wp.int64, device=dev), wp.zeros((nw, N, N), device=dev)]
+                wp.launch_tiled(k, dim=nw, inputs=ins, outputs=outs, block_dim=32, device=dev)
+                return [x.numpy() for x in ins[1:]] + [np.sort(outs[0].numpy()), outs[1].numpy()]
+
+            compare(launch, atol=1e-4)
+            """
+        )
+        _run_metal(self, snippet, True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
