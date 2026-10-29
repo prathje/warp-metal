@@ -272,6 +272,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_metal_r9_fixes import TestMetalR9Fixes
     from warp.tests.test_metal_r10_tilechol import TestMetalR10TileChol
     from warp.tests.test_metal_r11_mblock import TestMetalR11MultiBlock
+    from warp.tests.test_metal_r11_silent import TestMetalR11Silent
     from warp.tests.test_metal_runtime import TestMetalRuntime, TestMetalRuntimeSubprocess
     from warp.tests.test_metal_tiles_ext import (
         TestMetalMeshWinding,
@@ -519,6 +520,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestMetalR9Fixes,
         TestMetalR10TileChol,
         TestMetalR11MultiBlock,
+        TestMetalR11Silent,
         TestMetalR8BsrTranspose,
         TestMetalR8InternalLaunchesOffTape,
         TestMetalR8TileAdjointEdge,
