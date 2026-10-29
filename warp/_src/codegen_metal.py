@@ -9372,6 +9372,9 @@ def _emit_tile_adj_lower_solve(n: int, k: int, msl_scalar: str) -> str:
 # Threadgroup budget (floats) of the cooperative linear-algebra reverse:
 # Apple Silicon caps threadgroup memory at 32 KB.
 _COOP_TG_FLOATS = 8192
+# Atomics that keep a small-N (< 24) gemm + Cholesky kernel serial (see
+# ``_small_coop`` in ``_generate_msl_kernel_uncached``).
+_SMALL_COOP_ATOMIC_PAT = re.compile(r"\bwp::(?:atomic_\w+|array_atomic_\w+_slot|tile_atomic_\w*)\s*[<(]")
 
 
 def _emit_tile_adj_cholesky_coop(n: int, msl_scalar: str, staged: bool) -> str:
@@ -21074,6 +21077,11 @@ def _generate_msl_kernel_uncached(
         # it to the shape it was validated on (Featherstone's ``wp.tid()``).
         and any("builtin_tid1d(" in raw for raw in forward_lines)
         and not any(re.search(r"\bbuiltin_tid[234]d\s*\(", raw) for raw in forward_lines)
+        # No scalar / tile atomics: a serial kernel with atomics launched with
+        # an explicit lane dim (``wp.launch(dim=(n, B), block_dim=B)``) runs
+        # every lane as its own block (r11-silent); a cooperative one cannot
+        # and raises, so widening such a kernel would break a working launch.
+        and not any(_SMALL_COOP_ATOMIC_PAT.search(raw.split("//", 1)[0]) for raw in forward_lines)
     ):
         is_coop_kernel = True
         pre_coop_chol_n, pre_coop_chol_scalar = _small_coop

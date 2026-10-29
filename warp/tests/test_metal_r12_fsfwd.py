@@ -177,6 +177,48 @@ class TestMetalR12FeatherstoneForward(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=900)
 
+    def test_small_articulations_with_atomics_stay_serial(self):
+        # A small-N gemm + Cholesky kernel with atomics keeps the serial model:
+        # once r11-silent is merged a serial tile kernel launched with an
+        # explicit lane dim runs every lane (its atomics per lane, as CPU),
+        # which a cooperative kernel cannot do (it raises). Widening it would
+        # break such launches; idempotent atomic_max is replicable on its own
+        # and was widened before this check.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            n = 8
+            for op in ("add", "max"):
+                @wp.kernel(module="unique")
+                def k(j: wp.array3d(dtype=float), h: wp.array3d(dtype=float), l: wp.array3d(dtype=float),
+                      acc: wp.array(dtype=float)):
+                    i = wp.tid()
+                    J = wp.tile_load(j[i], shape=(6, n))
+                    H = wp.tile_zeros(shape=(n, n), dtype=float)
+                    wp.tile_matmul(wp.tile_transpose(J), J, H)
+                    wp.tile_store(h[i], H)
+                    wp.tile_store(l[i], wp.tile_cholesky(wp.tile_diag_add(H, wp.tile_ones(shape=n, dtype=float))))
+                    if wp.static(op == "add"):
+                        wp.atomic_add(acc, 0, 1.0)
+                    else:
+                        wp.atomic_max(acc, 0, float(i))
+
+                rng = np.random.default_rng(11)
+                j0 = rng.standard_normal((4, 6, n)).astype(np.float32)
+                o = {}
+                for dev in ("cpu", "metal:0"):
+                    outs = [wp.zeros((4, n, n), dtype=float, device=dev) for _ in range(2)]
+                    acc = wp.zeros(1, dtype=float, device=dev)
+                    wp.launch_tiled(k, dim=4, inputs=[wp.array(j0, device=dev)], outputs=outs + [acc],
+                                    device=dev, block_dim=64)
+                    o[dev] = [x.numpy() for x in outs] + [acc.numpy()]
+                for q in range(3):
+                    same(o["metal:0"][q], o["cpu"][q], f"{op} out{q}")
+                assert k._metal_artifact.coop_chol_n == 0, op
+                assert "wp_tile_matmulres_" not in k._metal_artifact.source, op
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=900)
+
     def test_large_cholesky_resident_without_scratch(self):
         # load -> cholesky -> store above N = 64: the factor is resident (it
         # was by-value through the N^2 scratch before, ~20-35x slower).
