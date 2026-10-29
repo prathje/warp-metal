@@ -588,6 +588,59 @@ class TestMetalRuntime(unittest.TestCase):
             np.testing.assert_array_equal(results[0][0], results[1][0])
             np.testing.assert_array_equal(results[0][1], results[1][1])
 
+    def test_utils_radix_sort_small_matches_multi_pass(self):
+        """Short sorts run in one dispatch (``wp_radix_sort_small``).
+
+        Same stable order as the multi-dispatch passes, including skipped passes (one digit for
+        every key), partial bit ranges and graph replay.
+        """
+        from warp._src import metal_utils  # noqa: PLC0415
+
+        self._force_device_utils()
+        rng = np.random.default_rng(12)
+        gens = {
+            wp.int64: lambda n: rng.integers(-(2**62), 2**62, n, dtype=np.int64),
+            wp.uint64: lambda n: rng.integers(0, 2**12, n, dtype=np.uint64) << np.uint64(40),
+            wp.int32: lambda n: rng.integers(-50, 50, n).astype(np.int32),
+            wp.float32: lambda n: (rng.standard_normal(n) * 1e3).astype(np.float32),
+        }
+
+        def run(key_type, value_type, k, v, small_max, begin_bit=0, end_bit=None, captured=False):
+            saved = metal_utils._RADIX_SMALL_MAX
+            metal_utils._RADIX_SMALL_MAX = small_max
+            try:
+                keys = wp.array(np.concatenate([k, k[::-1]]), dtype=key_type)
+                values = wp.array(np.concatenate([v, v]), dtype=value_type)
+                if captured:
+                    with wp.ScopedCapture() as capture:
+                        wp.utils.radix_sort_pairs(keys, values, k.size, begin_bit, end_bit)
+                    wp.capture_launch(capture.graph)
+                else:
+                    wp.utils.radix_sort_pairs(keys, values, k.size, begin_bit, end_bit)
+                return keys.numpy()[: k.size], values.numpy()[: k.size]
+            finally:
+                metal_utils._RADIX_SMALL_MAX = saved
+
+        for key_type, gen in gens.items():
+            for value_type in (wp.int32, wp.int64):
+                for n in (1, 2, 31, 256, 257, 1000, 2048):
+                    k = gen(n)
+                    k[: n // 3] = k[n // 3 : 2 * (n // 3)]  # duplicates exercise stability
+                    v = np.arange(n, dtype=wp.dtype_to_numpy(value_type))
+                    small = run(key_type, value_type, k, v, 2048, captured=n == 1000)
+                    multi = run(key_type, value_type, k, v, 0)
+                    np.testing.assert_array_equal(small[0].view(np.uint8), multi[0].view(np.uint8))
+                    np.testing.assert_array_equal(small[1], multi[1])
+                    order = np.argsort(k, kind="stable")
+                    np.testing.assert_array_equal(small[1], v[order])
+        k = rng.integers(-(2**31), 2**31, 1500, dtype=np.int64).astype(np.int32)
+        v = np.arange(k.size, dtype=np.int32)
+        for begin_bit, end_bit in ((4, 12), (0, 7), (8, 32), (3, 3)):
+            small = run(wp.int32, wp.int32, k, v, 2048, begin_bit, end_bit)
+            multi = run(wp.int32, wp.int32, k, v, 0, begin_bit, end_bit)
+            np.testing.assert_array_equal(small[0], multi[0])
+            np.testing.assert_array_equal(small[1], multi[1])
+
     def test_utils_segmented_sort(self):
         self._force_device_utils()
         rng = np.random.default_rng(3)

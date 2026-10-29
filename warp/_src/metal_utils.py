@@ -23,7 +23,10 @@ Algorithms:
   counts digits per 1024-element tile (digit-major layout), an exclusive scan
   turns counts into global offsets, and a scatter kernel ranks elements
   stably with SIMD-group ballots. Keys are 32- or 64-bit (signed and float
-  keys are bit-twiddled into unsigned order), values 4 or 8 bytes.
+  keys are bit-twiddled into unsigned order), values 4 or 8 bytes. Sorts of
+  at most ``_RADIX_SMALL_MAX`` elements run every pass in one threadgroup and
+  one dispatch (same ranking, so the same stable order), skipping passes whose
+  digit is the same for every key.
 * segmented sort: one radix sort over 64-bit composite keys
   ``(segment_start << 32) | radix(key)`` carrying the element index, then a
   gather. Segments may be listed in any order (they must not overlap). Elements outside every segment keep their own index as the
@@ -310,6 +313,134 @@ WP_RADIX_SCATTER_INST(uint, ulong, "32_64")
 WP_RADIX_SCATTER_INST(ulong, uint, "64_32")
 WP_RADIX_SCATTER_INST(ulong, ulong, "64_64")
 
+// Whole LSD radix sort of a short array in one threadgroup and one dispatch: per pass a
+// histogram over all n keys, an exclusive scan of the digit counts, and the stable
+// ballot-ranked scatter of wp_radix_scatter over 256-element rounds in input order, so
+// the result is the same stable order. A pass whose digit is equal for every key would
+// keep the order and is skipped. keys/vals hold 2n elements (upper half scratch); the
+// sorted result ends in the lower half.
+struct RadixSmallParams {
+    uint n;
+    uint begin_bit;
+    uint end_bit;
+    uint kind;
+};
+
+template <typename K, typename V>
+kernel void wp_radix_sort_small(device K* keys [[buffer(0)]],
+                                device V* vals [[buffer(1)]],
+                                constant RadixSmallParams& p [[buffer(2)]],
+                                uint lid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint h[256];
+    threadgroup uint base[256];
+    threadgroup uint counts[RADIX_SIMDS * 256];
+    threadgroup uint sgsum[RADIX_SIMDS];
+    threadgroup uint skip_sh;
+    const uint n = p.n;
+    device K* src_k = keys;
+    device V* src_v = vals;
+    device K* dst_k = keys + n;
+    device V* dst_v = vals + n;
+    const ulong lanemask_lt = (1ul << lane) - 1ul;
+    for (uint shift = p.begin_bit; shift < p.end_bit; shift += 8u) {
+        const uint bits = min(8u, p.end_bit - shift);
+        const uint mask = (1u << bits) - 1u;
+        atomic_store_explicit(&h[lid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lid; i < n; i += RADIX_TG) {
+            const uint d = uint((wp_to_radix(src_k[i], p.kind) >> shift) & K(mask));
+            atomic_fetch_add_explicit(&h[d], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = atomic_load_explicit(&h[lid], memory_order_relaxed);
+        const uint ex = simd_prefix_exclusive_sum(c);
+        if (lane == 31u) {
+            sgsum[sid] = ex + c;
+        }
+        if (lid == 0u) {
+            skip_sh = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint off = ex;
+        for (uint s = 0; s < sid; ++s) {
+            off += sgsum[s];
+        }
+        base[lid] = off;
+        if (c == n) {
+            skip_sh = 1u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (skip_sh != 0u) {
+            continue;
+        }
+        for (uint r0 = 0; r0 < n; r0 += RADIX_TG) {
+            for (uint j = lid; j < RADIX_SIMDS * 256u; j += RADIX_TG) {
+                counts[j] = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint i = r0 + lid;
+            const bool valid = i < n;
+            K k = K(0);
+            V v = V(0);
+            uint d = 0u;
+            if (valid) {
+                k = src_k[i];
+                v = src_v[i];
+                d = uint((wp_to_radix(k, p.kind) >> shift) & K(mask));
+            }
+            ulong m = wp_ballot(valid);
+            for (uint bit = 0; bit < bits; ++bit) {
+                const bool set = ((d >> bit) & 1u) != 0u;
+                const ulong vb = wp_ballot(set);
+                m &= set ? vb : ~vb;
+            }
+            const uint rank = popcount(m & lanemask_lt);
+            if (valid && rank == 0u) {
+                counts[sid * 256u + d] = popcount(m);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (valid) {
+                uint o = base[d] + rank;
+                for (uint s = 0; s < sid; ++s) {
+                    o += counts[s * 256u + d];
+                }
+                dst_k[o] = k;
+                dst_v[o] = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tot = 0u;
+            for (uint s = 0; s < RADIX_SIMDS; ++s) {
+                tot += counts[s * 256u + lid];
+            }
+            base[lid] += tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        device K* tk = src_k;
+        device V* tv = src_v;
+        src_k = dst_k;
+        src_v = dst_v;
+        dst_k = tk;
+        dst_v = tv;
+    }
+    if (src_k != keys) {
+        for (uint i = lid; i < n; i += RADIX_TG) {
+            keys[i] = src_k[i];
+            vals[i] = src_v[i];
+        }
+    }
+}
+
+#define WP_RADIX_SMALL_INST(K, V, NAME)                                                                         \
+    template [[host_name("wp_radix_sort_small_" NAME)]] kernel void wp_radix_sort_small<K, V>(                 \
+        device K*, device V*, constant RadixSmallParams&, uint, uint, uint);
+WP_RADIX_SMALL_INST(uint, uint, "32_32")
+WP_RADIX_SMALL_INST(uint, ulong, "32_64")
+WP_RADIX_SMALL_INST(ulong, uint, "64_32")
+WP_RADIX_SMALL_INST(ulong, ulong, "64_64")
+
 // --------------------------------------------------------------------------
 // Segmented sort helpers
 // --------------------------------------------------------------------------
@@ -515,6 +646,8 @@ kernel void wp_reduce_partials_f32(device const float* partials [[buffer(0)]],
 _SCAN_TILE = 2048
 _RADIX_TILE = 1024
 _TG = 256
+_RADIX_SMALL_MAX = 2048
+"""Largest radix sort run by the single-dispatch ``wp_radix_sort_small`` kernel."""
 
 _SCAN_TYPES = {wp.int32: ("int", "i"), wp.uint32: ("uint", "I"), wp.int64: ("long", "q"), wp.float32: ("float", "f")}
 
@@ -671,6 +804,16 @@ def _radix_sort(keys, values, n, key_bits, value_bytes, kind, begin_bit, end_bit
 
     disp = _dispatcher()
     kbytes = key_bits // 8
+    if n <= _RADIX_SMALL_MAX:
+        # One threadgroup, one dispatch for all passes (same stable order).
+        _dispatch(
+            f"wp_radix_sort_small_{key_bits}_{value_bytes * 8}",
+            [keys, values, _bytes("<4I", n, begin_bit, end_bit, kind)],
+            ["rw", "rw", None],
+            (_TG, 1, 1),
+            (_TG, 1, 1),
+        )
+        return
     nblocks = _ceil_div(n, _RADIX_TILE)
     hist = _scratch.get(disp, "radix_hist", 256 * nblocks * 4)
     key_lo, key_hi = keys, BufferSlice(keys.buffer, keys.offset + n * kbytes)
