@@ -199,6 +199,57 @@ class TestMetalR11TileCholBackward(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=600)
 
+    def test_cooperative_atomic_min_max_results_match_cpu(self):
+        # atomic min / max / and / or leave the same memory whether one lane
+        # or 32 apply them, but only the first lane gets the original value
+        # back: a cooperative kernel that reads the returned value stored the
+        # updated one (CPU 5, Metal 3). Read results keep the kernel serial;
+        # discarded ones stay cooperative.
+        snippet = _COMMON + textwrap.dedent(
+            """
+            n = 32
+
+            @wp.kernel(module="unique")
+            def k_used(a: wp.array3d(dtype=float), out: wp.array3d(dtype=float), m: wp.array(dtype=float),
+                       mi: wp.array(dtype=int), old: wp.array(dtype=float), oldi: wp.array(dtype=int)):
+                i = wp.tid()
+                t = wp.tile_load(a[i], shape=(n, n))
+                o = wp.atomic_max(mi, i, 7)
+                if o < 7:
+                    t = wp.tile_diag_add(t, wp.tile_ones(shape=n, dtype=float))
+                wp.tile_store(out[i], wp.tile_cholesky(t))
+                old[i] = wp.atomic_min(m, i, 3.0)
+                oldi[i] = wp.atomic_or(mi, i, 8)
+
+            @wp.kernel(module="unique")
+            def k_unused(a: wp.array3d(dtype=float), out: wp.array3d(dtype=float), m: wp.array(dtype=float)):
+                i = wp.tid()
+                wp.tile_store(out[i], wp.tile_cholesky(wp.tile_load(a[i], shape=(n, n))))
+                wp.atomic_min(m, i, 3.0)
+
+            a0 = spd(np.random.default_rng(5), 3, n)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                a = wp.array(a0, device=dev)
+                out = wp.zeros_like(a)
+                m = wp.full(3, 5.0, dtype=float, device=dev)
+                mi = wp.full(3, 1, dtype=int, device=dev)
+                old = wp.zeros(3, dtype=float, device=dev)
+                oldi = wp.zeros(3, dtype=int, device=dev)
+                wp.launch_tiled(k_used, dim=3, inputs=[a, out, m, mi, old, oldi], device=dev, block_dim=64)
+                out2 = wp.zeros_like(a)
+                m2 = wp.full(3, 5.0, dtype=float, device=dev)
+                wp.launch_tiled(k_unused, dim=3, inputs=[a, out2, m2], device=dev, block_dim=64)
+                res[dev] = (out.numpy(), m.numpy(), mi.numpy(), old.numpy(), oldi.numpy(), out2.numpy(), m2.numpy())
+            for q, what in enumerate(("L", "m", "mi", "old", "oldi", "L2", "m2")):
+                same(res["metal:0"][q], res["cpu"][q], what)
+            assert np.all(res["metal:0"][3] == 5.0) and np.all(res["metal:0"][4] == 7)
+            assert k_used._metal_artifact.coop_chol_n == 0
+            assert k_unused._metal_artifact.coop_chol_n == n
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=600)
+
     def test_dead_cholesky_reverse_is_dropped(self):
         # Featherstone's shape: tile_diag_add has no adjoint, so the Cholesky
         # reverse feeds nothing; the backward computes neither it nor the

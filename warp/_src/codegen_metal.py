@@ -13882,6 +13882,12 @@ _COOP_REVERSE_UNSAFE_PAT = re.compile(
 # so are atomic min / max / and / or; accumulating or exchanging atomics are
 # not. (Prints are compiled out on Metal.)
 _COOP_FORWARD_UNSAFE_PAT = re.compile(r"\bwp::\w*atomic_(?:add|sub|inc|dec|xor|cas|exch)\w*\s*[<(]")
+# Atomic min / max / and / or: the stored result is idempotent, but each lane
+# gets a different previous value (the first lane sees the original, the
+# others the updated one), so the statement is only replicable when the
+# returned value is never read.
+_COOP_FORWARD_IDEMPOTENT_ATOMIC_PAT = re.compile(r"\bwp::\w*atomic_(?:min|max|and|or)\w*\s*[<(]")
+_COOP_ATOMIC_RESULT_PAT = re.compile(r"^\s*(var_\w+)\s*=\s*wp::\w*atomic_(?:min|max|and|or)\w*\s*[<(]")
 _ADJ_TILE_IO_PAT = re.compile(r"\bwp::adj_tile_(?:load|store)\s*\(([^)]*)\)")
 
 
@@ -13898,6 +13904,14 @@ def _coop_replicable(lines: list[str], tile_var_vec_n: dict[str, int], adjoint: 
         if not adjoint:
             if _COOP_FORWARD_UNSAFE_PAT.search(code):
                 return False
+            if _COOP_FORWARD_IDEMPOTENT_ATOMIC_PAT.search(code):
+                m = _COOP_ATOMIC_RESULT_PAT.match(code)
+                if m is None:
+                    return False
+                pat = re.compile(r"\b" + re.escape(m.group(1)) + r"\b")
+                assign = re.compile(r"^\s*" + re.escape(m.group(1)) + r"\s*=[^=]")
+                if any(pat.search(c) and not assign.match(c) for c in (r.split("//", 1)[0] for r in lines)):
+                    return False
             continue
         if _COOP_REVERSE_UNSAFE_PAT.search(code.replace("wp::adj_tile_store(", "wp::adj_tile_io(")):
             return False
