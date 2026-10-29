@@ -8708,6 +8708,125 @@ _COOP_CHOL_MIN_N = 24
 _COOP_CHOL_MAX_N = 88
 
 
+# Read-modify-write atomics (not ``atomic_load`` / ``atomic_store``, which the
+# 32 lanes repeat harmlessly with identical operands).
+_COOP_RMW_ATOMIC_PAT = re.compile(
+    r"\b(?:atomic_fetch_\w+_explicit|atomic_exchange_explicit|atomic_compare_exchange_\w+|wp_atomic_\w+|"
+    # ``wp_a16_*`` / ``wp_a64_*``: float16 and 64-bit integer atomics (``_rewrite_wide_atomics``).
+    r"wp_f64_atomic_\w+|wp_a16_\w+|wp_a64_\w+)\s*\("
+)
+# ``var_X = ...``, or one element of it: ``var_X[k]`` (vector), ``var_X[c][r]``
+# (native matrix), ``var_X.c[i]`` (tile / ``wp_matRxC`` / ``wp_vecN`` struct).
+_COOP_ATOMIC_LHS_PAT = re.compile(r"^\s*(?:if\s*\([^;]*\)\s*)?(var_\w+)((?:\.c)?(?:\[[^\]]*\])*)\s*=[^=]")
+_COOP_BROADCAST_TYPES = frozenset({"float", "int", "uint", "half", "short", "ushort"})
+# 64-bit scalars: broadcast as two 32-bit halves.
+_COOP_BROADCAST_WIDE_TYPES = frozenset({"long", "ulong"})
+# Element scalar of the MSL vector / matrix types a composite atomic result
+# is declared with (``float3``, ``float2x2``, ``int4``, ``wp_vec6_float``,
+# ``wp_mat2x3_float``).
+_COOP_ELEM_TYPE_PATS = (
+    re.compile(r"^(float|int|uint|half|short|ushort)\d(?:x\d)?$"),
+    re.compile(r"^wp_(?:vec\d+|mat\d+x\d+)_(float|int|uint|half|short|ushort)$"),
+)
+
+
+def _coop_elem_scalar(decl_type: str) -> str | None:
+    for pat in _COOP_ELEM_TYPE_PATS:
+        m = pat.match(decl_type)
+        if m is not None:
+            return m.group(1)
+    return None
+
+
+_COOP_TILE_FILL_LHS_PAT = re.compile(r"^\s*do\s*\{.*?\b(var_\w+)\.c\[[^\]]*\]\s*=[^=]")
+_COOP_TILE_DECL_PAT = r"^\s*wp_tile_(\d+)x(\d+)_(\w+)\s+{var}\s*;"
+
+
+def _coop_var_is_read(var: str, text: str) -> bool:
+    """Whether ``var`` is read anywhere in ``text`` (not only declared or assigned)."""
+    n_all = len(re.findall(rf"\b{var}\b", text))
+    # Plain and element writes, including initialized declarations
+    # (``float var_1__0 = float(0);`` for an inlined ``@wp.func`` local).
+    n_writes = len(re.findall(rf"\b{var}(?:\.c\[[^\]]*\])?\s*=(?!=)", text))
+    n_bare_decls = len(re.findall(rf"^\s*(?:const\s+)?\w+\s+{var}\s*;", text, re.M))
+    return n_all > n_writes + n_bare_decls
+
+
+def _coop_lane0_atomics(body_lines: list[str], kernel_name: str) -> list[str]:
+    """Run each read-modify-write atomic of a cooperative kernel on lane 0 only.
+
+    All 32 lanes of a cooperative tile kernel execute the scalar body
+    redundantly, so an unguarded ``atomic_add`` landed 32 times (and
+    ``atomic_cas`` / ``atomic_exch`` handed each lane a different old value).
+    The statement is guarded by ``_coop_lane == 0u`` and the value it
+    assigns (a scalar, or every element of the previous-value tile of a
+    ``tile_atomic_add``) is broadcast from lane 0 (lanes are converged here:
+    the body has no lane-dependent control flow). Shapes this cannot
+    rewrite raise.
+    """
+    text = "\n".join(body_lines)
+    out: list[str] = []
+    for ln in body_lines:
+        if not _COOP_RMW_ATOMIC_PAT.search(ln):
+            out.append(ln)
+            continue
+        stripped = ln.strip()
+        if not stripped.endswith(";") or stripped.count("{") != stripped.count("}"):
+            raise MetalCodegenError(
+                f"Kernel '{kernel_name}': cannot run the atomic statement {stripped[:120]!r} of a cooperative "
+                "tile kernel on one lane (all 32 lanes would apply it)"
+            )
+        indent = ln[: len(ln) - len(ln.lstrip())]
+        out.append(f"{indent}if (_coop_lane == 0u) {{ {stripped} }}")
+        m = _COOP_ATOMIC_LHS_PAT.match(ln)
+        tile_m = None if m is not None else _COOP_TILE_FILL_LHS_PAT.match(ln)
+        if m is None and tile_m is None:
+            # Any other shape that assigns a read variable cannot be broadcast.
+            other = re.match(r"^[^;(]*?\b(var_\w+)[^;(=]*=[^=]", ln)
+            if other is not None and _coop_var_is_read(other.group(1), text):
+                raise MetalCodegenError(
+                    f"Kernel '{kernel_name}': cannot broadcast the result of the atomic statement "
+                    f"{stripped[:120]!r} of a cooperative tile kernel from lane 0"
+                )
+            continue
+        var = (m or tile_m).group(1)
+        # Broadcast whenever the type allows it (one SIMD shuffle; no need
+        # to prove the value unread). Only an unbroadcastable value that is
+        # read raises.
+        if tile_m is not None:
+            tdecl = re.search(_COOP_TILE_DECL_PAT.format(var=var), text, re.M)
+            if tdecl is not None and tdecl.group(3) in _COOP_BROADCAST_TYPES:
+                n = int(tdecl.group(1)) * int(tdecl.group(2))
+                out.append(
+                    f"{indent}for (int _cb_i = 0; _cb_i < {n}; ++_cb_i) "
+                    f"{var}.c[_cb_i] = metal::simd_broadcast({var}.c[_cb_i], (ushort)0);"
+                )
+                continue
+        else:
+            decl = re.search(rf"^\s*(?:const\s+)?(\w+)\s+{var}\s*(?:=[^;]*)?;", text, re.M)
+            elem = m.group(2)
+            dtype = decl.group(1) if decl is not None else None
+            if dtype is not None and not elem and dtype in _COOP_BROADCAST_TYPES:
+                out.append(f"{indent}{var} = metal::simd_broadcast({var}, (ushort)0);")
+                continue
+            if dtype is not None and not elem and dtype in _COOP_BROADCAST_WIDE_TYPES:
+                out.append(
+                    f"{indent}{var} = as_type<{dtype}>(metal::simd_broadcast(as_type<uint2>({var}), (ushort)0));"
+                )
+                continue
+            if dtype is not None and elem and _coop_elem_scalar(dtype) is not None:
+                # One component of a vector / matrix atomic (each component is
+                # its own atomic, see ``fold_multidim_atomics``).
+                out.append(f"{indent}{var}{elem} = metal::simd_broadcast({var}{elem}, (ushort)0);")
+                continue
+        if _coop_var_is_read(var, text):
+            raise MetalCodegenError(
+                f"Kernel '{kernel_name}': the value returned by the atomic statement {stripped[:120]!r} of a "
+                "cooperative tile kernel is read, and its type cannot be broadcast from lane 0"
+            )
+    return out
+
+
 # --- Cooperative load/store: kept for future use --------------------
 # Tried in commit 02bfba9e and 38f74e5d. At the sizes we currently
 # ship (N ≤ 88, tile fits in L1 cache), ``_emit_tile_load_coop``'s
@@ -17186,6 +17305,21 @@ class MetalKernelArtifact:
     # ``i, j = wp.tid()``), e.g. ``tile_scatter_masked(t, j, v, m)``: folding
     # the lane dim would run lane 0 only, so such launches raise instead.
     lane_tile_index: bool = False
+    # What the launcher needs to decide whether folding an explicit lane dim
+    # (``wp.launch(dim=(n, B), block_dim=B)``) is unobservable; see
+    # ``_lane_dim_folds``. The first four come from the kernel's forward IR,
+    # so the forward and adjoint artifacts agree.
+    # Arity of ``wp.tid()`` when the kernel reads its last component, else 0.
+    lane_tid_arity: int = 0
+    # Scalar (non-tile) atomics, which every lane of a block runs.
+    lane_scalar_atomics: bool = False
+    # ``wp.tile_atomic_*``: once per block on CUDA, once per thread on CPU.
+    lane_tile_atomics: bool = False
+    # ``wp.block_dim()`` (lowered to 1, so lane-strided loops run serially).
+    lane_uses_block_dim: bool = False
+    # Adjoint artifact of a kernel with tile stores: their adjoints consume
+    # (read, then zero) the stored array's gradient once per block.
+    lane_tile_store_adjoint: bool = False
     # Serial-model kernel calling ``wp.tile_from_thread``: every thread is its
     # own block, so a broadcast from another lane cannot be honoured; the
     # launcher refuses ``block_dim > 1`` (see ``_lane_broadcast_launch_error``).
@@ -22491,6 +22625,22 @@ def _generate_msl_kernel_uncached(
         # index — every thread in the threadgroup gets the same
         # worldid and the cooperative helpers stay in lockstep.
         body_lines = [ln.replace("thread_position_in_grid.x", "threadgroup_position_in_grid.x") for ln in body_lines]
+        # The init prologue's grid stride counts threadgroups (worlds), not lanes.
+        body_lines = [
+            ln.replace(
+                "int _init_gridx = (int)threads_per_grid.x;", "int _init_gridx = (int)(threads_per_grid.x / 32u);"
+            )
+            for ln in body_lines
+        ]
+        body_lines = _coop_lane0_atomics(body_lines, adj.fun_name)
+        # A ``@wp.func_native`` snippet is an opaque helper in the header:
+        # an atomic inside it would still run on all 32 lanes.
+        for snip in {m.group(1) for ln in body_lines for m in _NATIVE_SNIPPET_REF_PAT.finditer(ln)}:
+            if re.search(r"atomic", _NATIVE_SNIPPET_DEFS.get(snip, ""), re.I):
+                raise MetalCodegenError(
+                    f"Kernel '{adj.fun_name}': the native snippet {snip!r} uses atomics, which a cooperative "
+                    "tile kernel would apply once per lane (32 times)"
+                )
 
     # ``bool_local = arr;`` — Warp >= 1.18 lowers short-circuit ``and``/``or``
     # (e.g. ``if row_counts and row >= 0:`` in ``warp.sparse.bsr_row_index``)
@@ -22847,6 +22997,11 @@ def _generate_msl_kernel_uncached(
         # missed, but tile/block kernels call it at kernel scope.
         lane_tile_index=coop_block_n == 0 and _lane_indexes_tile_op(forward_lines) and not _lane_unfold,
         lane_broadcast=coop_block_n == 0 and any("wp::tile_from_thread" in _ln for _ln in forward_lines),
+        lane_tid_arity=_lane_tid_arity(adj),
+        lane_scalar_atomics=_ir_matches(adj, _SCALAR_ATOMIC_IR_PAT),
+        lane_tile_atomics=_ir_matches(adj, _TILE_ATOMIC_IR_PAT),
+        lane_uses_block_dim=_ir_matches(adj, _BLOCK_DIM_IR_PAT),
+        lane_tile_store_adjoint=adjoint and _ir_matches(adj, _TILE_STORE_IR_PAT),
         tile_block_fold=not _lane_unfold
         and (
             "builtin_block_dim" in "\n".join(adj.blocks[0].body_forward)
@@ -26352,6 +26507,101 @@ def _lane_sum_unfoldable(lines: list[str]) -> bool:
     return True
 
 
+_SCALAR_ATOMIC_IR_PAT = re.compile(r"\bwp::(?:atomic_\w+|array_atomic_\w+_slot)\s*[<(]")
+_TILE_ATOMIC_IR_PAT = re.compile(r"\bwp::tile_atomic_\w*\s*[<(]")
+_BLOCK_DIM_IR_PAT = re.compile(r"\bbuiltin_block_dim\s*\(")
+_TILE_STORE_IR_PAT = re.compile(r"\bwp::tile_(?:store|scatter)\w*\s*[<(]")
+_TID_ARGS_PAT = re.compile(r"\bbuiltin_tid([23])d\s*\(([^()]*)\)")
+
+
+def _lane_tid_arity(adj) -> int:
+    """Arity of the kernel's 2-D / 3-D ``wp.tid()`` if its last component is read, else 0."""
+    lines = [
+        ln
+        for block in getattr(adj, "blocks", None) or ()
+        for ln in block.body_forward
+        if not ln.lstrip().startswith("//")
+    ]
+    # Every ``wp.tid()`` call: a kernel may unpack it more than once
+    # (``w, _ = wp.tid()`` ... ``_, lane = wp.tid()``).
+    for i, ln in enumerate(lines):
+        m = _TID_ARGS_PAT.search(ln)
+        if m is None:
+            continue
+        n = int(m.group(1))
+        args = [a.strip() for a in m.group(2).split(",")]
+        if len(args) < n:
+            continue
+        lane = re.compile(rf"\b{re.escape(args[n - 1])}\b")
+        if any(lane.search(other) for j, other in enumerate(lines) if j != i):
+            return n
+    return 0
+
+
+class _TiledLaunchDim(list):
+    """The launch dims ``wp.launch_tiled`` builds on Metal: its trailing lane dim is implicit.
+
+    ``wp.launch_tiled(dim=D, block_dim=B)`` resolves ``B`` to 1 on CPU, so each
+    block runs as one thread whose lane reads 0; the Metal fold reproduces
+    that. ``wp.launch(dim=(*D, B), block_dim=B)`` instead runs ``B`` threads
+    per block on CPU and CUDA alike. The marker survives ``wp.Tape`` replay,
+    which passes the recorded ``dim`` object back to ``wp.launch``.
+    """
+
+
+def tiled_launch_dim(dim) -> list:
+    """Mark the dims of a ``wp.launch_tiled`` launch on Metal (see ``_TiledLaunchDim``)."""
+    return _TiledLaunchDim(dim)
+
+
+def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
+    """Whether a serial tile kernel's trailing lane dim (``dims[-1] == block_dim``) may be folded.
+
+    Folding runs one thread per block whose lane reads 0, which is what CPU
+    does for ``wp.launch_tiled``. For an explicit lane dim
+    (``wp.launch(dim=(n, B), block_dim=B)``) CPU and CUDA run the kernel's
+    scalar code on every lane, so the fold is only unobservable when the
+    kernel neither reads the lane nor runs scalar atomics (stores of values
+    that do not depend on the lane are the same from every lane). Otherwise
+    each lane runs as its own one-thread block, exactly as on CPU, unless
+    the kernel calls ``wp.block_dim()``: that lowers to 1, so the fold keeps
+    running CUDA-style lane-strided loops (``range(lane, n, wp.block_dim())``)
+    serially on lane 0, as before.
+
+    Raises :class:`MetalCodegenError` where neither model is faithful.
+    """
+    if isinstance(dim, _TiledLaunchDim) or getattr(artifact, "lane_uses_block_dim", False):
+        return True
+    reads_lane = getattr(artifact, "lane_tid_arity", 0) == len(dims)
+    if not reads_lane and not getattr(artifact, "lane_scalar_atomics", False):
+        return True
+    what = "reads the lane of wp.tid()" if reads_lane else "runs scalar atomics"
+    where = (
+        f"Kernel '{kernel.key}' is a tile kernel launched with an explicit lane dim "
+        f"(dim={tuple(dims)}, block_dim={block_dim}) and {what}, so every lane must run its scalar code."
+    )
+    if getattr(artifact, "coop_chol_n", 0):
+        raise MetalCodegenError(
+            f"{where} Metal runs this kernel's tile_cholesky cooperatively across the block's threads with "
+            "scalar code on lane 0 only, so it cannot give each lane its own id or atomics; use "
+            "wp.launch_tiled and keep lane-dependent work out of the kernel."
+        )
+    if getattr(artifact, "lane_tile_atomics", False):
+        raise MetalCodegenError(
+            f"{where} It also calls a tile atomic, which CUDA applies once per block and CPU once per "
+            "lane, so Metal cannot pick one; use wp.launch_tiled or move the lane-dependent code out."
+        )
+    if getattr(artifact, "lane_tile_store_adjoint", False):
+        raise MetalCodegenError(
+            f"{where} Its backward pass runs every lane as its own block, so each lane would consume the "
+            "gradient of the tile store that CPU and CUDA consume once per block; use wp.launch_tiled or "
+            "move the lane-dependent code out of the differentiated kernel."
+        )
+    if len(dims) > 3:
+        raise MetalCodegenError(f"{where} Metal cannot keep the lane dim of a 4-D launch.")
+    return False
+
+
 def _lane_tile_launch_error(kernel, block_dim: int) -> str:
     return (
         f"Kernel '{kernel.key}' indexes a tile scatter with the lane of wp.tid(). On Metal tile kernels run "
@@ -26370,7 +26620,7 @@ def _lane_broadcast_launch_error(kernel, block_dim: int) -> str:
     )
 
 
-def _fold_tiled_block_dim(artifact, dims: tuple, block_dim: int) -> tuple:
+def _fold_tiled_block_dim(artifact, dims: tuple, block_dim: int, kernel=None, dim=None) -> tuple:
     """Drop the trailing lane dim of a 4-D+ ``wp.launch_tiled`` launch.
 
     ``wp.launch_tiled(dim=(a, b, c), block_dim=B)`` launches ``(a, b, c, B)``
@@ -26389,6 +26639,7 @@ def _fold_tiled_block_dim(artifact, dims: tuple, block_dim: int) -> tuple:
         and getattr(artifact, "tile_block_fold", True)
         and block_dim > 1
         and dims[-1] == block_dim
+        and (kernel is None or _lane_dim_folds(kernel, artifact, dim, dims, block_dim))
     ):
         return dims[:-1]
     return dims
@@ -27188,7 +27439,7 @@ def launch_metal_kernel_native(
         dims = tuple(dim)
     if len(dims) == 0:
         return
-    dims = _fold_tiled_block_dim(artifact, dims, block_dim)
+    dims = _fold_tiled_block_dim(artifact, dims, block_dim, kernel, dim)
     if len(dims) == 4 and artifact.tid4:
         # 4-D tid: fold the last two launch dims into grid z; the kernel
         # decomposes via the ``__tid4_dim3`` input bound above.
@@ -27228,7 +27479,8 @@ def launch_metal_kernel_native(
         if getattr(artifact, "tile_block_fold", True) and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1:
             if getattr(artifact, "lane_tile_index", False):
                 raise RuntimeError(_lane_tile_launch_error(kernel, block_dim))
-            dims = dims[:-1]
+            if _lane_dim_folds(kernel, artifact, dim, dims, block_dim):
+                dims = dims[:-1]
         elif artifact.native_lane_dependent and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1:
             raise RuntimeError(_native_lane_launch_error(kernel, block_dim))
         grid_x = dims[0]
@@ -27259,7 +27511,10 @@ def launch_metal_kernel_native(
             grid_x = grid_x * 32
             grid = (grid_x, grid_y, grid_z)
             tg = (32, 1, 1)
-        if artifact.needs_init_barrier and grid_y * grid_z > 1:
+        # Not for cooperative kernels: their 32 lanes must stay one
+        # threadgroup per (x, y, z) item (lane id, shared tiles); native
+        # dispatch emits no init prologue, so nothing needs the reshape.
+        elif artifact.needs_init_barrier and grid_y * grid_z > 1:
             if grid_y * grid_z <= 1024:
                 tg = (1, grid_y, grid_z)
             # else: keep default tg and accept potential race (matches MLX path's behaviour).
@@ -27381,6 +27636,9 @@ class MetalLaunch:
         self._outputs = list(outputs)
 
     def set_dim(self, dim) -> None:
+        if isinstance(self.dim, _TiledLaunchDim) and not isinstance(dim, int):
+            # Recorded by ``wp.launch_tiled``: the new dims keep its lane dim.
+            dim = tiled_launch_dim(dim)
         self.dim = dim
 
     def set_param_at_index(self, index: int, value, adjoint: bool = False) -> None:
@@ -27992,7 +28250,7 @@ def _launch_metal_kernel(
         dims = tuple(dim)
     if len(dims) == 0:
         return
-    dims = _fold_tiled_block_dim(artifact, dims, block_dim)
+    dims = _fold_tiled_block_dim(artifact, dims, block_dim, kernel, dim)
     if len(dims) == 4 and artifact.tid4:
         # 4-D tid: fold the last two launch dims into grid z; the kernel
         # decomposes via the ``__tid4_dim3`` input bound above.
@@ -28042,7 +28300,8 @@ def _launch_metal_kernel(
     elif getattr(artifact, "tile_block_fold", True) and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1:
         if getattr(artifact, "lane_tile_index", False):
             raise RuntimeError(_lane_tile_launch_error(kernel, block_dim))
-        dims = dims[:-1]
+        if _lane_dim_folds(kernel, artifact, dim, dims, block_dim):
+            dims = dims[:-1]
     elif (
         getattr(artifact, "native_lane_dependent", False) and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1
     ):
@@ -28087,6 +28346,17 @@ def _launch_metal_kernel(
         grid_x = grid_x * 32
         grid = (grid_x, grid_y, grid_z)
         tg = (32, 1, 1)
+        if artifact.needs_init_barrier and grid_y * grid_z > 1:
+            # The init-barrier reshape below would split the 32 lanes of a
+            # cooperative item across threadgroups. Without a prologue
+            # (non-atomic outputs bind in place) it is not needed; with one,
+            # the seed cannot be ordered against the other items' writes.
+            if any(n.endswith("__init") for n in artifact.input_names) or artifact.init_shadow_packed_outputs:
+                raise MetalCodegenError(
+                    f"Kernel '{kernel.key}' uses cooperative tiles with seeded atomic outputs on a "
+                    f"multi-dimensional launch (dim={dim}), which the MLX dispatch path cannot order; "
+                    "enable native dispatch (warp.config.metal_native_dispatch / WARP_METAL_NATIVE_DISPATCH=1)."
+                )
 
     # Kernels with an output-init prologue need every thread that shares
     # a worldid (the y/z grid axes) to be in the same threadgroup so the
@@ -28095,7 +28365,7 @@ def _launch_metal_kernel(
     # threadgroup, capped at the Apple GPU's 1024 max-threads-per-
     # threadgroup limit. Falls back to the default tg (with a logged
     # warning) when the per-world thread count exceeds the limit.
-    if artifact.needs_init_barrier and grid_y * grid_z > 1:
+    if artifact.needs_init_barrier and grid_y * grid_z > 1 and artifact.coop_chol_n == 0:
         if grid_y * grid_z <= 1024:
             tg = (1, grid_y, grid_z)
         else:

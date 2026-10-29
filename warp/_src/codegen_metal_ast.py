@@ -5458,7 +5458,13 @@ _ATOMIC_TO_MSL = {
     # ignore) the trailing memory_order argument these raw lines pass.
     "atomic_min": "wp_atomic_min",
     "atomic_max": "wp_atomic_max",
+    # Integer vectors only (Warp has no float bitwise atomics).
+    "atomic_and": "atomic_fetch_and_explicit",
+    "atomic_or": "atomic_fetch_or_explicit",
+    "atomic_xor": "atomic_fetch_xor_explicit",
 }
+# Atomics Warp applies componentwise to vector / matrix arrays.
+_COMPOSITE_ATOMIC_OPS = (*_ATOMIC_OPS, "atomic_and", "atomic_or", "atomic_xor")
 
 
 def fold_multidim_atomics(
@@ -5486,15 +5492,12 @@ def fold_multidim_atomics(
       - **Vec-dtype arr**: MSL has no atomic on vector types, so we
         expand into N component-wise atomic ops emitted as raw
         ``atomic_fetch_<op>_explicit(&arr[idx*N + k], val[k], ...)``
-        lines via :class:`_RawLine`. The Assign's LHS (which Warp's IR
-        sets to the *previous* value before the atomic) is required to
-        be unreferenced — we don't materialise it, since vec-atomic
-        return values are rarely used and reconstructing the previous
-        vec from N scalar swaps would be racy anyway.
+        lines via :class:`_RawLine`. Each component's previous value goes
+        to the matching component of the Assign's LHS, as on CPU / CUDA,
+        whose composite atomics are componentwise too (each component is
+        atomic on its own; the vector as a whole is not).
 
-    Mat-dtype atomic isn't seen in the kernels we cover; if encountered,
-    it falls through and surfaces a clear error in the unsupported-
-    intrinsic guard.
+    Mat-dtype arrays expand the same way, one atomic per element.
 
     ``extra_array_labels`` names further bound arrays (the synthetic
     ``<arg>__<field>`` labels of struct-held array fields) that lower like
@@ -5507,6 +5510,32 @@ def fold_multidim_atomics(
 _MSL_NATIVE_MAT_N = (2, 3, 4)
 
 
+def _vec_atomic_lines(
+    indent: str,
+    msl_name: str,
+    arr_label: str,
+    flat_idx: str,
+    value: str,
+    vec_n: int,
+    lhs: str,
+) -> list[_RawLine]:
+    """Expand one vec-dtype atomic into ``vec_n`` scalar atomics.
+
+    Component ``k`` of ``var_<lhs>`` receives the previous value of
+    component ``k`` (``wp.atomic_*`` returns the old vector).
+    """
+    base = f"({flat_idx}) * {vec_n}"
+    return [
+        _RawLine(
+            raw=(
+                f"{indent}var_{lhs}[{k}] = "
+                f"{msl_name}(&{arr_label}[{base} + {k}], {value}[{k}], memory_order_relaxed);"
+            )
+        )
+        for k in range(vec_n)
+    ]
+
+
 def _mat_atomic_lines(
     indent: str,
     msl_name: str,
@@ -5515,6 +5544,7 @@ def _mat_atomic_lines(
     value: str,
     rows: int,
     cols: int,
+    lhs: str,
 ) -> list[_RawLine]:
     """Expand one mat-dtype atomic into ``rows * cols`` scalar atomics.
 
@@ -5524,6 +5554,8 @@ def _mat_atomic_lines(
     is represented in MSL: square native sizes are column-major matrices
     (so logical ``[r][c]`` is ``value[c][r]``), while every other shape is
     our row-major ``wp_matRxC_<scalar>`` struct (``value.c[r * cols + c]``).
+    The previous value of each element goes to the same element of
+    ``var_<lhs>`` (the old matrix ``wp.atomic_*`` returns).
     """
     native = rows == cols and rows in _MSL_NATIVE_MAT_N
     stride = rows * cols
@@ -5531,10 +5563,13 @@ def _mat_atomic_lines(
     lines: list[_RawLine] = []
     for r in range(rows):
         for c in range(cols):
-            comp = f"{value}[{c}][{r}]" if native else f"{value}.c[{r * cols + c}]"
+            elem = f"[{c}][{r}]" if native else f".c[{r * cols + c}]"
             lines.append(
                 _RawLine(
-                    raw=f"{indent}{msl_name}(&{arr_label}[{base} + {r * cols + c}], {comp}, memory_order_relaxed);"
+                    raw=(
+                        f"{indent}var_{lhs}{elem} = "
+                        f"{msl_name}(&{arr_label}[{base} + {r * cols + c}], {value}{elem}, memory_order_relaxed);"
+                    )
                 )
             )
     return lines
@@ -5557,29 +5592,34 @@ def _apply_multidim_atomics(
         if (
             isinstance(n, Assign)
             and isinstance(n.expr, Builtin)
-            and n.expr.name in _ATOMIC_OPS
+            and n.expr.name in _COMPOSITE_ATOMIC_OPS
             and len(n.expr.args) == 3
         ):
             arr_arg = n.expr.args[0]
             arr_label = _strip_var_prefix(arr_arg)
             if arr_label is not None and arr_label in arg_label_set and arr_label in vec_arr_info:
-                flat_idx = n.expr.args[1]
-                value = n.expr.args[2]
-                indent = _leading_indent(n.raw)
                 vec_n, _ = vec_arr_info[arr_label]
-                msl_name = _ATOMIC_TO_MSL[n.expr.name]
-                base = f"({flat_idx}) * {vec_n}"
-                for k in range(vec_n):
-                    out.append(
-                        _RawLine(
-                            raw=(f"{indent}{msl_name}(&{arr_label}[{base} + {k}], {value}[{k}], memory_order_relaxed);")
-                        )
+                out.extend(
+                    _vec_atomic_lines(
+                        _leading_indent(n.raw),
+                        _ATOMIC_TO_MSL[n.expr.name],
+                        arr_label,
+                        n.expr.args[1],
+                        n.expr.args[2],
+                        vec_n,
+                        n.lhs,
                     )
+                )
                 continue
             # Same treatment for mat-dtype arrays — MSL has no atomic on
             # matrices either. warp.sparse's ``bsr_mm`` accumulates block
             # values this way (a wp.fem system matrix product).
-            if arr_label is not None and arr_label in arg_label_set and arr_label in mat_arr_info:
+            if (
+                arr_label is not None
+                and arr_label in arg_label_set
+                and arr_label in mat_arr_info
+                and n.expr.name in _ATOMIC_OPS
+            ):
                 rows, cols, _ = mat_arr_info[arr_label]
                 out.extend(
                     _mat_atomic_lines(
@@ -5590,6 +5630,7 @@ def _apply_multidim_atomics(
                         n.expr.args[2],
                         rows,
                         cols,
+                        n.lhs,
                     )
                 )
                 continue
@@ -5640,13 +5681,17 @@ def _apply_multidim_atomics(
         if (
             isinstance(n, Assign)
             and isinstance(n.expr, Builtin)
-            and n.expr.name in _ATOMIC_OPS
+            and n.expr.name in _COMPOSITE_ATOMIC_OPS
             and len(n.expr.args) > 3
         ):
             args = n.expr.args
             arr_arg = args[0]
             arr_label = _strip_var_prefix(arr_arg)
-            if arr_label is None or arr_label not in arg_label_set:
+            if (
+                arr_label is None
+                or arr_label not in arg_label_set
+                or (n.expr.name not in _ATOMIC_OPS and arr_label not in vec_arr_info)
+            ):
                 out.append(n)
                 continue
             indices = list(args[1:-1])
@@ -5673,22 +5718,17 @@ def _apply_multidim_atomics(
 
             if arr_label in vec_arr_info:
                 vec_n, _ = vec_arr_info[arr_label]
-                msl_name = _ATOMIC_TO_MSL[n.expr.name]
-                # Per-component atomic ops. Use parens around flat_idx
-                # since the per-component multiply binds tighter.
-                base = f"({flat_idx}) * {vec_n}"
-                for k in range(vec_n):
-                    out.append(
-                        _RawLine(
-                            raw=(f"{indent}{msl_name}(&{arr_label}[{base} + {k}], {value}[{k}], memory_order_relaxed);")
-                        )
-                    )
+                out.extend(
+                    _vec_atomic_lines(indent, _ATOMIC_TO_MSL[n.expr.name], arr_label, flat_idx, value, vec_n, n.lhs)
+                )
                 continue
 
             if arr_label in mat_arr_info:
                 rows, cols, _ = mat_arr_info[arr_label]
                 out.extend(
-                    _mat_atomic_lines(indent, _ATOMIC_TO_MSL[n.expr.name], arr_label, flat_idx, value, rows, cols)
+                    _mat_atomic_lines(
+                        indent, _ATOMIC_TO_MSL[n.expr.name], arr_label, flat_idx, value, rows, cols, n.lhs
+                    )
                 )
                 continue
 
