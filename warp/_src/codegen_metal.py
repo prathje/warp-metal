@@ -10752,9 +10752,7 @@ def _plan_smem_tiles(
             continue
         if any(i > idx and (i, "adj_chol_A") not in roles[src] for i in present[src]):
             continue
-        if any(
-            r not in ("chol_dst", "solve_L", "store_src", "adj_chol_L", "adj_store_val") for _i, r in roles[dst]
-        ):
+        if any(r not in ("chol_dst", "solve_L", "store_src", "adj_chol_L", "adj_store_val") for _i, r in roles[dst]):
             continue
         chains.append([src, dst])
         claimed.update((src, dst))
@@ -11407,7 +11405,7 @@ def _build_kernel_header(source: str) -> str:
         }
     ):
         parts.append(_emit_tile_adj_lower_solve_coop(n_, k_, sc_, staged=not pl_))
-    cholesky_pat =re.compile(r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky\b(?!_solve|_inplace|_coop)")
+    cholesky_pat = re.compile(r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky\b(?!_solve|_inplace|_coop)")
     cholesky_solve_pat = re.compile(r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_solve_(\d+)\b")
     coop_cholesky_pat = re.compile(r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_coop\b")
     seen_cholesky: set[tuple[int, str]] = set()
@@ -13870,6 +13868,7 @@ _ADJ_TILE_LOWER_SOLVE_PAT = re.compile(r"(?<![\w:])(?:wp::)?adj_tile_lower_solve
 _ADJ_TILE_CHOLESKY_PAT = re.compile(r"\bwp::adj_tile_cholesky\s*(<[^()]*>)\s*\(([^)]*)\)")
 _LINALG_REVERSE_PAT = re.compile(r"\badj_tile_(?:cholesky|lower_solve)\s*[<(]")
 _TILE_LOWER_SOLVE_INPLACE_PAT = re.compile(r"\btile_lower_solve_inplace\s*\(([^)]*)\)")
+_TILE_UPPER_SOLVE_INPLACE_PAT = re.compile(r"\btile_upper_solve_inplace\s*\(([^)]*)\)")
 # Calls a cooperative (32-lane) backward kernel cannot replicate across lanes:
 # every lane runs the body with the same values, so an operation whose effect
 # is not idempotent would apply once per lane. ``adj_tile_load`` /
@@ -13920,6 +13919,7 @@ def _drop_dead_cholesky_reverse(lines: list[str]) -> list[str]:
     as well when its result appears only as the (unread) value operand of
     ``adj_tile_store``. Dropping both is exact.
     """
+
     def code(raw: str) -> str:
         return raw.split("//", 1)[0]
 
@@ -13987,6 +13987,7 @@ def _plan_cholesky_reverse_duals(lines: list[str]) -> tuple[str, str | None] | N
     into ``adj_A``'s update by the fused helper (``adj_A`` was zero, so the
     update is its value) and is then scattered.
     """
+
     def code(raw: str) -> str:
         return raw.split("//", 1)[0]
 
@@ -14069,7 +14070,8 @@ def _coop_reverse_size(lines: list[str], tile_var_dims: dict[str, tuple[int, int
     if not (_COOP_CHOL_MIN_N <= n <= _COOP_CHOL_MAX_N) or any(r > n * n for r in rhs):
         return 0
     return n
-_TILE_UPPER_SOLVE_INPLACE_PAT = re.compile(r"\btile_upper_solve_inplace\s*\(([^)]*)\)")
+
+
 # ``tile_fft(dir, batch, size, var_X)`` / ``tile_ifft(...)`` — the
 # no-MathDx dispatch emits these bare (namespace="") with the FFT
 # geometry when building for Metal (``metal_backend`` builder option):
@@ -15307,7 +15309,9 @@ def _translate_tile_intrinsics(
             if ol in smem_tiles:
                 return f"wp_tile_adjchol_res_{n}_float({_smem_slot(smem_tiles[ol])}, {_REV_SMEM_NAME}, _coop_lane)"
             if ol in coldist_tiles or ol in distributed_tiles or tile_var_vec_n.get(ol, 0):
-                raise MetalCodegenError(f"MSL codegen: reverse of tile_cholesky on these tiles is not supported ({call!r})")
+                raise MetalCodegenError(
+                    f"MSL codegen: reverse of tile_cholesky on these tiles is not supported ({call!r})"
+                )
             return f"wp_tile_adjchol_res_pl_{n}_float({out_arg}, {_REV_SMEM_NAME}, _coop_lane)"
         if adj_a == adj_out:
             raise MetalCodegenError(f"MSL codegen: reverse of tile_cholesky with aliased duals ({call!r})")
@@ -21920,7 +21924,7 @@ def _generate_msl_kernel_uncached(
                                 f"if (_coop_lane == 0u && ({in_bounds})) {tgt} = 0.0f; }}"
                             )
                     elif coop_scatter:
-                        _hdr = "const int _ag_i = _ag_e / {c}; const int _ag_j = _ag_e - _ag_i * {c}; ".format(c=cols)
+                        _hdr = f"const int _ag_i = _ag_e / {cols}; const int _ag_j = _ag_e - _ag_i * {cols}; "
                         _strided = f"for (int _ag_e = (int)_coop_lane; _ag_e < {rows * cols}; _ag_e += 32) {{ {_hdr}"
                         if op == "tile_load":
                             stmt = f"{_strided}{stmt} }}"
