@@ -127,6 +127,15 @@ def _u64_max_old(vals: wp.array[wp.uint64], out: wp.array[wp.uint64], old: wp.ar
     old[i] = wp.atomic_max(out, 0, vals[i])
 
 
+@wp.kernel
+def _axpy_shifted(x: wp.array[wp.float32], y: wp.array[wp.float32], a: wp.float32):
+    # y[i] = a * y[i] + x[(i + n / 2 + 7) % n]: reads a far-away thread's x, so it races with
+    # an unfinished writer of x.
+    i = wp.tid()
+    n = x.shape[0]
+    y[i] = a * y[i] + x[(i + n // 2 + 7) % n]
+
+
 EMPTY_KEY = wp.constant(wp.uint64(0xFFFFFFFFFFFFFFFF))
 
 
@@ -232,6 +241,42 @@ class TestMetalRuntime(unittest.TestCase):
         self._scoped.__exit__(None, None, None)
 
     # -- capture state ------------------------------------------------------
+
+    def test_flat_graph_replays_as_one_range(self):
+        """A flat graph replays all commands as one ICB range with command barriers at the
+        dependency-chunk boundaries: same results as eager launches, independent work still
+        shares chunks, and repeated replays stay exact."""
+        from warp._src import metal_dispatch  # noqa: PLC0415
+
+        if not metal_dispatch._FLAT_SINGLE_RANGE:
+            self.skipTest("WARP_METAL_FLAT_SINGLE_RANGE=0")
+        n = 1 << 20
+        rng = np.random.default_rng(4)
+        x0 = rng.random(n).astype(np.float32)
+        y0 = rng.random(n).astype(np.float32)
+        z0 = rng.random(n).astype(np.float32)
+
+        def step(x, y, z):
+            for _ in range(40):
+                wp.launch(_incr, dim=n, inputs=[x])  # RAW / WAR chain through x and y
+                wp.launch(_axpy_shifted, dim=n, inputs=[x, y, 0.5])
+                wp.launch(_axpy_shifted, dim=n, inputs=[y, x, 0.25])
+                wp.launch(_incr, dim=n, inputs=[z])  # independent of the chain
+                wp.copy(z, y, count=n // 3)
+
+        ref = [wp.array(v) for v in (x0, y0, z0)]
+        for _ in range(3):
+            step(*ref)
+        arrs = [wp.array(v) for v in (x0, y0, z0)]
+        with wp.ScopedCapture() as capture:
+            step(*arrs)
+        graph = capture.graph._metal_graph
+        self.assertIsNone(graph._program)
+        self.assertEqual(graph._chunks, [(0, graph.count)])
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        for got, want in zip(arrs, ref, strict=True):
+            np.testing.assert_array_equal(got.numpy(), want.numpy())
 
     def test_is_capturing(self):
         a = wp.zeros(8, dtype=wp.float32)
