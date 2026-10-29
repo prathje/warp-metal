@@ -21160,7 +21160,7 @@ def _generate_msl_kernel_uncached(
                     smem_tiles[_lb] = (smem_arena_floats + _off, _r, _c, _sc)
                 smem_arena_floats += res_floats
     if _small_coop is not None:
-        # Keep the tentative cooperative model only for a resident gemm.
+        # Keep the tentative cooperative model only for a resident gemm ...
         _gemm_acc = set()
         for raw in forward_lines:
             if (m := _TILE_MATMUL_ACC_PAT.search(raw)) is not None:
@@ -21169,7 +21169,11 @@ def _generate_msl_kernel_uncached(
                     _gemm_acc.add(_mm_args[5][len("var_") :])
             elif (m := _TILE_MATMUL_ASSIGN_PAT.search(raw)) is not None:
                 _gemm_acc.add(m.group(1))
-        if not _gemm_acc & set(smem_tiles):
+        # ... and a resident factorization: with a private factor (e.g. Newton's
+        # IK LM kernel, whose factor feeds tile_cholesky_solve) most of the body
+        # would still be replayed by every lane.
+        _chol_dst = {m.group(1) for raw in forward_lines if (m := _SMEM_CHOL_PAT.search(raw.split("//", 1)[0]))}
+        if not _gemm_acc & set(smem_tiles) or not _chol_dst or not _chol_dst <= set(smem_tiles):
             is_coop_kernel = False
             pre_coop_chol_n = 0
             smem_tiles, smem_arena_floats = {}, 0

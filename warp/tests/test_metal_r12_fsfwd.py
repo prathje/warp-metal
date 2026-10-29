@@ -147,6 +147,32 @@ class TestMetalR12FeatherstoneForward(unittest.TestCase):
             wp.launch_tiled(k_chol, dim=2, inputs=[a], outputs=[out], device="metal:0", block_dim=64)
             np.testing.assert_allclose(out.numpy(), a0 / 2.0)
             assert k_chol._metal_artifact.coop_chol_n == 0
+
+            # Newton IK LM shape: the factor feeds tile_cholesky_solve (private),
+            # so the kernel stays serial.
+            @wp.kernel(module="unique")
+            def k_ik(jac: wp.array3d(dtype=float), res: wp.array3d(dtype=float), out: wp.array2d(dtype=float)):
+                row = wp.tid()
+                J = wp.tile_load(jac[row], shape=(6, 7))
+                Jt = wp.tile_transpose(J)
+                JtJ = wp.tile_zeros(shape=(7, 7), dtype=float)
+                wp.tile_matmul(Jt, J, JtJ)
+                A = wp.tile_diag_add(JtJ, wp.tile_ones(shape=(7,), dtype=float))
+                g = wp.tile_zeros(shape=(7, 1), dtype=float)
+                wp.tile_matmul(Jt, wp.tile_load(res[row], shape=(6, 1)), g)
+                L = wp.tile_cholesky(A)
+                wp.tile_store(out[row], wp.tile_cholesky_solve(L, wp.tile_reshape(g, shape=(7,))))
+
+            rng = np.random.default_rng(5)
+            ins = [rng.standard_normal((4, 6, 7)).astype(np.float32), rng.standard_normal((4, 6, 1)).astype(np.float32)]
+            o = {}
+            for dev in ("cpu", "metal:0"):
+                out = wp.zeros((4, 7), dtype=float, device=dev)
+                wp.launch_tiled(k_ik, dim=4, inputs=[wp.array(x, device=dev) for x in ins], outputs=[out],
+                                device=dev, block_dim=64)
+                o[dev] = out.numpy()
+            same(o["metal:0"], o["cpu"], "ik")
+            assert k_ik._metal_artifact.coop_chol_n == 0
             """
         )
         _run_with_metal_native(self, snippet, timeout=900)
