@@ -183,6 +183,72 @@ class TestMetalUpstream1190(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=600)
 
+    def test_runtime_step_adjoints_match_cpu_bitwise(self):
+        # GH-2046 port: the adjoint of range(a, b, s) and of reversed(range(a, b, s))
+        # with a runtime step of either sign (or 0), empty and non-empty, in a kernel
+        # and inside a @wp.func. Each thread owns its slice of x, so the gradients do
+        # not depend on atomic order and must match the CPU bit for bit.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            N = 13
+
+            @wp.func
+            def widx(i: int):
+                r = i % N
+                if r < 0:
+                    r += N
+                return r
+
+            @wp.func
+            def fwd_loop(x: wp.array[float], t: int, a: int, b: int, s: int):
+                acc = float(0.0)
+                for i in range(a, b, s):
+                    acc += x[t * N + widx(i)] * float(widx(3 * i) + 1)
+                return acc
+
+            @wp.kernel(module="unique")
+            def k_fwd(A: wp.array[int], B: wp.array[int], S: wp.array[int], x: wp.array[float], y: wp.array[float]):
+                t = wp.tid()
+                acc = float(0.0)
+                for i in range(A[t], B[t], S[t]):
+                    acc += x[t * N + widx(i)] * float(widx(3 * i) + 1)
+                y[t] = acc
+
+            @wp.kernel(module="unique")
+            def k_rev(A: wp.array[int], B: wp.array[int], S: wp.array[int], x: wp.array[float], y: wp.array[float]):
+                t = wp.tid()
+                acc = float(0.0)
+                for i in reversed(range(A[t], B[t], S[t])):
+                    acc = acc * 0.5 + x[t * N + widx(i)] * float(widx(5 * i) + 1)
+                y[t] = acc
+
+            @wp.kernel(module="unique")
+            def k_func(A: wp.array[int], B: wp.array[int], S: wp.array[int], x: wp.array[float], y: wp.array[float]):
+                t = wp.tid()
+                y[t] = fwd_loop(x, t, A[t], B[t], S[t])
+
+            cases = [(a, b, s) for a in range(-5, 6) for b in range(-5, 6) for s in (-3, -2, -1, 0, 1, 2, 3)]
+            n = len(cases)
+            for kern in (k_fwd, k_rev, k_func):
+                out = {}
+                for dev in ("cpu", "metal:0"):
+                    rng = np.random.default_rng(7)
+                    A, B, S = (wp.array([c[j] for c in cases], dtype=int, device=dev) for j in range(3))
+                    x = wp.array(rng.integers(1, 9, N * n).astype(np.float32), device=dev, requires_grad=True)
+                    y = wp.zeros(n, dtype=float, device=dev, requires_grad=True)
+                    tape = wp.Tape()
+                    with tape:
+                        wp.launch(kern, dim=n, inputs=[A, B, S, x, y], device=dev)
+                    tape.backward(grads={y: wp.array(rng.integers(1, 5, n).astype(np.float32), device=dev)})
+                    out[dev] = (y.numpy(), x.grad.numpy())
+                np.testing.assert_array_equal(out["metal:0"][0], out["cpu"][0], err_msg=kern.key)
+                np.testing.assert_array_equal(out["metal:0"][1], out["cpu"][1], err_msg=kern.key)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=600)
+
     def test_hash_grid_extreme_coordinates_match_cpu(self):
         # GH-2163: cell coordinates clamp to [INT_MIN, INT_MAX - 1] (NaN -> 0)
         # for build and query, and the query span compares in 64 bits. Before,
