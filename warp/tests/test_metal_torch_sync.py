@@ -391,6 +391,22 @@ class TestMetalTorchSync(unittest.TestCase):
         """
         _run(self, code)
 
+    def test_dlpack_deleters_immortal_only_for_metal_exports(self):
+        # A CPU export keeps the upstream behavior; a Metal export keeps the
+        # deleter callbacks alive so a Torch tensor still alive at
+        # interpreter shutdown can call them without crashing.
+        code = """
+        import torch
+        from warp._src import dlpack
+
+        cpu_t = wp.to_torch(wp.zeros(8, dtype=float, device="cpu"))
+        assert not dlpack._metal_deleters_immortal
+        mps_t = wp.to_torch(wp.ones(8, dtype=float, device="metal:0"))
+        assert dlpack._metal_deleters_immortal
+        assert float(mps_t.sum()) == 8.0
+        """
+        _run(self, code)
+
 
 class TestMetalTorchSyncHost(unittest.TestCase):
     """Host-side parts that run without a Metal device."""

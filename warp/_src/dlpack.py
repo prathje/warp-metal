@@ -98,15 +98,25 @@ def _dlpack_capsule_deleter(ptr) -> None:
             managed_tensor.deleter(managed_ptr)
 
 
-# Immortalize the ctypes callbacks: consumers (e.g. a Torch tensor wrapping an
-# exported capsule) hold raw pointers into these closures and may invoke them
-# during interpreter shutdown, AFTER this module's globals have been cleared.
-# If the CFUNCTYPE objects were deallocated with the module dict, their libffi
-# closures would be freed and the late call would crash with EXC_BAD_ACCESS in
-# ffi_closure_SYSV_inner. The extra permanent reference keeps the closures
-# alive for the life of the process (two small allocations).
-Py_IncRef(_dlpack_tensor_deleter)
-Py_IncRef(_dlpack_capsule_deleter)
+_metal_deleters_immortal = False
+
+
+def _immortalize_deleters_for_metal() -> None:
+    """Keep the ctypes deleter callbacks alive for the life of the process.
+
+    Only called for Metal exports. Consumers (e.g. a Torch MPS tensor wrapping
+    an exported capsule) hold raw pointers into these closures and may invoke
+    them during interpreter shutdown, AFTER this module's globals have been
+    cleared. If the CFUNCTYPE objects were deallocated with the module dict,
+    their libffi closures would be freed and the late call would crash with
+    EXC_BAD_ACCESS in ffi_closure_SYSV_inner. CPU and CUDA exports keep the
+    upstream behavior.
+    """
+    global _metal_deleters_immortal
+    if not _metal_deleters_immortal:
+        Py_IncRef(_dlpack_tensor_deleter)
+        Py_IncRef(_dlpack_capsule_deleter)
+        _metal_deleters_immortal = True
 
 
 def _device_to_dlpack(wp_device: warp._src.context.Device) -> DLDevice:
@@ -297,6 +307,7 @@ def to_dlpack(wp_array: warp.array):
     # ``kDLMetal`` convention.
     data_value = wp_array.ptr
     if getattr(wp_array.device, "is_metal", False):
+        _immortalize_deleters_for_metal()
         if warp.config.metal_native_dispatch:
             from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
 
