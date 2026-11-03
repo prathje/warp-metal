@@ -12699,17 +12699,24 @@ def launch(
             # ``MetalLaunch`` for the (lack of) replay optimisation.
             return MetalLaunch(kernel, dim, inputs, outputs, device, block_dim=block_dim)
 
-        launch_metal_kernel(
-            kernel,
-            dim,
-            inputs,
-            outputs,
-            device,
-            block_dim=block_dim,
-            adjoint=adjoint,
-            adj_inputs=adj_inputs,
-            adj_outputs=adj_outputs,
-        )
+        try:
+            launch_metal_kernel(
+                kernel,
+                dim,
+                inputs,
+                outputs,
+                device,
+                block_dim=block_dim,
+                adjoint=adjoint,
+                adj_inputs=adj_inputs,
+                adj_outputs=adj_outputs,
+            )
+        except Exception as error:
+            # As for the CPU/CUDA module load below (GH-2171): a kept build
+            # error must not keep the failed kernel alive.
+            _clear_error_frames(error)
+            del kernel
+            raise
         # Record on an active tape so a later ``tape.backward()`` raises the
         # adjoint-launch error above instead of silently replaying an empty
         # tape (which would leave all gradients at zero).

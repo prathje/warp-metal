@@ -18989,6 +18989,47 @@ def _callee_ir_current(snapshot) -> bool:
     return all(getattr(func_adj, "blocks", None) is blocks for func_adj, blocks in snapshot)
 
 
+def _build_metal_adj_ir(kernel, adj, bd: int, backward: bool) -> None:
+    # Module level rather than a closure in ``_ensure_adj_built``: a failed
+    # build keeps this frame in the error's traceback, and a closure cell
+    # would keep ``kernel`` alive after ``_clear_error_frames`` (GH-2171).
+    # ``output_arch=None`` routes tile-LTO builtins (e.g. ``tile_cholesky``)
+    # to their CPU/no-MathDx dispatch so they emit plain function calls
+    # rather than CUDA cuBLASDx LTO IR; ``metal_backend`` tells those
+    # dispatch funcs to emit their operands into the generated source so
+    # the MSL translators can rewrite the call. ``block_dim=1`` is the
+    # serial model (every cooperative-tile builtin compile-time-shapes
+    # itself as a single-element tile); ``_COOP_BLOCK_DIM`` is the honest
+    # width of the distributed-lane model.
+    # A build that raised leaves ``skip_build`` set, which would turn
+    # the retry at the other width into a silent no-op.
+    adj.skip_build = False
+    # A failed build still leaves ``adj.blocks`` populated (partially),
+    # so completion is tracked explicitly rather than by its presence.
+    adj._metal_ir_ok = False
+    adj.build(
+        builder=None,
+        default_builder_options={
+            "enable_backward": backward,
+            "output_arch": None,
+            "block_dim": bd,
+            "metal_backend": True,
+            # Deterministic atomics (``wp.DeterministicMode``) need launch-side
+            # scatter/sort-reduce buffers the Metal launcher does not provide,
+            # so the IR is always built with ordinary atomics; a requested
+            # deterministic mode is rejected below if the kernel uses atomics.
+            "deterministic": DeterministicMode.NOT_GUARANTEED,
+            "deterministic_max_records": 0,
+        },
+    )
+    _normalize_adj_ir(adj)
+    _check_deterministic_mode_supported(kernel, adj)
+    adj._metal_built_backward = backward
+    adj._metal_ir_blocks = adj.blocks
+    adj._metal_ir_callee_blocks = _callee_ir_snapshot(adj)
+    adj._metal_ir_ok = True
+
+
 def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: bool = False):
     """Build the kernel's forward IR if it hasn't been already; return the adj.
 
@@ -19005,43 +19046,6 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
     """
     adj = kernel.adj
 
-    def _build(bd: int, backward: bool) -> None:
-        # ``output_arch=None`` routes tile-LTO builtins (e.g. ``tile_cholesky``)
-        # to their CPU/no-MathDx dispatch so they emit plain function calls
-        # rather than CUDA cuBLASDx LTO IR; ``metal_backend`` tells those
-        # dispatch funcs to emit their operands into the generated source so
-        # the MSL translators can rewrite the call. ``block_dim=1`` is the
-        # serial model (every cooperative-tile builtin compile-time-shapes
-        # itself as a single-element tile); ``_COOP_BLOCK_DIM`` is the honest
-        # width of the distributed-lane model.
-        # A build that raised leaves ``skip_build`` set, which would turn
-        # the retry at the other width into a silent no-op.
-        adj.skip_build = False
-        # A failed build still leaves ``adj.blocks`` populated (partially),
-        # so completion is tracked explicitly rather than by its presence.
-        adj._metal_ir_ok = False
-        adj.build(
-            builder=None,
-            default_builder_options={
-                "enable_backward": backward,
-                "output_arch": None,
-                "block_dim": bd,
-                "metal_backend": True,
-                # Deterministic atomics (``wp.DeterministicMode``) need launch-side
-                # scatter/sort-reduce buffers the Metal launcher does not provide,
-                # so the IR is always built with ordinary atomics; a requested
-                # deterministic mode is rejected below if the kernel uses atomics.
-                "deterministic": DeterministicMode.NOT_GUARANTEED,
-                "deterministic_max_records": 0,
-            },
-        )
-        _normalize_adj_ir(adj)
-        _check_deterministic_mode_supported(kernel, adj)
-        adj._metal_built_backward = backward
-        adj._metal_ir_blocks = adj.blocks
-        adj._metal_ir_callee_blocks = _callee_ir_snapshot(adj)
-        adj._metal_ir_ok = True
-
     # A CPU/CUDA compile of the same kernel rebuilds ``kernel.adj`` with its
     # own builder options (``Adjoint.build`` makes a new ``blocks`` list), so
     # the IR no longer is the Metal one even though ``_metal_ir_ok`` is still
@@ -19057,7 +19061,7 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
         adj._metal_ir_ok = False
         stale_coop_n = getattr(adj, "_metal_coop_block_n", 0) or 0
         if stale_coop_n > 0:
-            _build(stale_coop_n, bool(getattr(adj, "_metal_built_backward", False)))
+            _build_metal_adj_ir(kernel, adj, stale_coop_n, bool(getattr(adj, "_metal_built_backward", False)))
             adj._metal_coop_plan = _coop_block_classify(adj, honest=True)
 
     def _has_reverse() -> bool:
@@ -19072,7 +19076,7 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
         # Already decided: the IR lives at the honest width. A backward
         # request only needs the reverse bodies added at that same width.
         if enable_backward and not _has_reverse():
-            _build(coop_n, True)
+            _build_metal_adj_ir(kernel, adj, coop_n, True)
             adj._metal_coop_plan = _coop_block_classify(adj, honest=True)
         if enable_backward and (adj._metal_coop_plan is None or not adj._metal_coop_plan.reverse_ok):
             raise MetalCodegenError(
@@ -19087,7 +19091,7 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
         # ``body_forward``, which a backward-enabled build produces
         # identically).
         try:
-            _build(1, enable_backward)
+            _build_metal_adj_ir(kernel, adj, 1, enable_backward)
         except Exception:
             # The serial model can't shape some block-wide kernels at all
             # (an explicit ``tile_broadcast(..., shape=(R, block_dim))``
@@ -19097,7 +19101,7 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
             if not want_coop or getattr(adj, "_metal_coop_block_checked", False):
                 raise
             adj._metal_coop_block_checked = True
-            _build(_COOP_BLOCK_DIM, enable_backward)
+            _build_metal_adj_ir(kernel, adj, _COOP_BLOCK_DIM, enable_backward)
             plan = _coop_block_classify(adj, honest=True)
             if plan is None:
                 raise
@@ -19115,12 +19119,12 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
     if want_coop and not getattr(adj, "_metal_coop_block_checked", False):
         adj._metal_coop_block_checked = True
         if _coop_block_classify(adj) is not None:
-            _build(_COOP_BLOCK_DIM, _has_reverse())
+            _build_metal_adj_ir(kernel, adj, _COOP_BLOCK_DIM, _has_reverse())
             plan = _coop_block_classify(adj, honest=True)
             if plan is None:
                 # The honest IR disagrees with the serial pre-check (a shape
                 # only the real width exposes) — stay serial.
-                _build(1, _has_reverse())
+                _build_metal_adj_ir(kernel, adj, 1, _has_reverse())
             else:
                 adj._metal_coop_block_n = _COOP_BLOCK_DIM
                 adj._metal_coop_plan = plan
@@ -19141,7 +19145,7 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
     ):
         adj._metal_wide_block_checked = True
         if _wide_block_eligible(adj):
-            _build(block_dim, _has_reverse())
+            _build_metal_adj_ir(kernel, adj, block_dim, _has_reverse())
             if _wide_block_eligible(adj):
                 adj._metal_coop_block_n = block_dim
                 adj._metal_coop_plan = _CoopPlan(
@@ -19152,7 +19156,7 @@ def _ensure_adj_built(kernel, block_dim: int | None = None, enable_backward: boo
                     singleton=frozenset(),
                 )
             else:
-                _build(1, _has_reverse())
+                _build_metal_adj_ir(kernel, adj, 1, _has_reverse())
         if enable_backward and getattr(adj, "_metal_coop_block_n", 0) == block_dim:
             raise MetalCodegenError(
                 f"Kernel {adj.fun_name!r}: reverse mode of a wide-block (barrier) kernel is not supported on Metal"
@@ -19784,7 +19788,7 @@ def _generate_msl_kernel_uncached(
     if os.environ.get("WARP_METAL_DUMP_IR"):
         _dump = os.path.join(os.environ["WARP_METAL_DUMP_IR"], f"{adj.fun_name}{'__adj' if adjoint else ''}.ir")
         os.makedirs(os.environ["WARP_METAL_DUMP_IR"], exist_ok=True)
-        with open(_dump, "w") as _f:
+        with open(_dump, "w", encoding="utf-8") as _f:
             _f.write("\n".join(forward_lines))
 
     vars_to_skip_decl: set[str] = _struct_skip | _drop_skip | _view_skip | _indexref_skip | _ptr_array_skip
@@ -26799,13 +26803,13 @@ def _get_or_build_metal_kernel_native(
                 import tempfile
 
                 dump_dir = tempfile.mkdtemp(prefix=f"warp_metal_fail_{kernel.key}_")
-                with open(os.path.join(dump_dir, "wrapped_source.metal"), "w") as f:
+                with open(os.path.join(dump_dir, "wrapped_source.metal"), "w", encoding="utf-8") as f:
                     f.write(wrapped)
                 blocks = getattr(kernel.adj, "blocks", None)
                 if blocks:
-                    with open(os.path.join(dump_dir, "forward_ir.cpp"), "w") as f:
+                    with open(os.path.join(dump_dir, "forward_ir.cpp"), "w", encoding="utf-8") as f:
                         f.write("\n".join(blocks[0].body_forward))
-                    with open(os.path.join(dump_dir, "variables.txt"), "w") as f:
+                    with open(os.path.join(dump_dir, "variables.txt"), "w", encoding="utf-8") as f:
                         for v in kernel.adj.variables:
                             f.write(f"var_{v.label}: {v.ctype()}\n")
                 print(f"[warp-metal] kernel '{kernel.key}' failed to compile; dumped to {dump_dir}", flush=True)
@@ -28428,7 +28432,7 @@ def launch_metal_kernel_native(
             import tempfile
 
             dump_dir = tempfile.mkdtemp(prefix=f"warp_metal_fail_{kernel.key}_")
-            with open(os.path.join(dump_dir, "wrapped_source.metal"), "w") as f:
+            with open(os.path.join(dump_dir, "wrapped_source.metal"), "w", encoding="utf-8") as f:
                 f.write(getattr(kernel, "_metal_native_wrapped_source", "") or "")
             print(f"[warp-metal] kernel '{kernel.key}' failed; dumped to {dump_dir}", flush=True)
         raise
@@ -29267,9 +29271,9 @@ def _launch_metal_kernel(
             import tempfile
 
             dump_dir = tempfile.mkdtemp(prefix=f"warp_metal_fail_{kernel.key}_")
-            with open(os.path.join(dump_dir, "header.metal"), "w") as f:
+            with open(os.path.join(dump_dir, "header.metal"), "w", encoding="utf-8") as f:
                 f.write(artifact.header or "")
-            with open(os.path.join(dump_dir, "source.metal"), "w") as f:
+            with open(os.path.join(dump_dir, "source.metal"), "w", encoding="utf-8") as f:
                 f.write(artifact.source or "")
             print(f"[warp-metal] kernel '{kernel.key}' failed; dumped to {dump_dir}", flush=True)
         raise
@@ -29311,9 +29315,9 @@ def _launch_metal_kernel(
             import tempfile
 
             dump_dir = tempfile.mkdtemp(prefix=f"warp_metal_fail_{kernel.key}_")
-            with open(os.path.join(dump_dir, "header.metal"), "w") as f:
+            with open(os.path.join(dump_dir, "header.metal"), "w", encoding="utf-8") as f:
                 f.write(artifact.header or "")
-            with open(os.path.join(dump_dir, "source.metal"), "w") as f:
+            with open(os.path.join(dump_dir, "source.metal"), "w", encoding="utf-8") as f:
                 f.write(artifact.source or "")
             print(f"[warp-metal] kernel '{kernel.key}' failed; dumped to {dump_dir}", flush=True)
         raise
