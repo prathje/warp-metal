@@ -654,7 +654,11 @@ class TileExt:
             # would run before the view's offsets are even declared.
             return self._lower_ops(line)
         if self.views:
-            referenced = {mm.group(1) for mm in self._label_pat.finditer(line) if mm.group(0).startswith("var_")}
+            # First-use order: a set here made the emitted refresh / write-back
+            # order (and the MSL text) depend on the process's hash seed.
+            referenced = dict.fromkeys(
+                mm.group(1) for mm in self._label_pat.finditer(line) if mm.group(0).startswith("var_")
+            )
             views_here = [v for v in referenced if v in self.views and v not in self.smem]
             if views_here:
                 pre = " ".join(self._refresh_chain(v) for v in views_here if self._view_chain_volatile(v))

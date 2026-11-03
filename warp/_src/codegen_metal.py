@@ -12540,7 +12540,7 @@ def _spin_region_bail_reason(lines: list[str], start: int, loop_end: int, lock_a
     # Locals declared inside the span would go out of scope once the span
     # is wrapped in its own block.
     tail = "\n".join(lines[release + 1 :])
-    for name in declared:
+    for name in sorted(declared):
         if re.search(rf"\b{re.escape(name)}\b", tail):
             return f"local {name!r} declared in the critical section is used after the release"
     return release
@@ -17203,7 +17203,12 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
     if not getattr(adj, "blocks", None):
         adj.build(
             builder=None,
-            default_builder_options={"enable_backward": False, "output_arch": None, "block_dim": 256},
+            default_builder_options={
+                "enable_backward": False,
+                "output_arch": None,
+                "block_dim": 256,
+                "metal_backend": True,
+            },
         )
     params = []
     caller_args = list(caller_args)
@@ -23488,7 +23493,7 @@ def _generate_msl_kernel_uncached(
         body_lines = _coop_lane0_atomics(body_lines, adj.fun_name)
         # A ``@wp.func_native`` snippet is an opaque helper in the header:
         # an atomic inside it would still run on all 32 lanes.
-        for snip in {m.group(1) for ln in body_lines for m in _NATIVE_SNIPPET_REF_PAT.finditer(ln)}:
+        for snip in dict.fromkeys(m.group(1) for ln in body_lines for m in _NATIVE_SNIPPET_REF_PAT.finditer(ln)):
             if re.search(r"atomic", _NATIVE_SNIPPET_DEFS.get(snip, ""), re.I):
                 raise MetalCodegenError(
                     f"Kernel '{adj.fun_name}': the native snippet {snip!r} uses atomics, which a cooperative "

@@ -4157,6 +4157,15 @@ class Adjoint:
         mutated = {
             n.id for stmt in body for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
         }
+        if adj.builder_options.get("metal_backend", False):
+            # Metal keys its source and kernel caches on the generated text, so emit the
+            # copies in first-store order rather than in the hash-randomised set order.
+            mutated = dict.fromkeys(
+                n.id
+                for stmt in body
+                for n in ast.walk(stmt)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+            )
         for name in mutated:
             var = adj.symbols.get(name)
             if adj.is_constant_iter_symbol(name) and isinstance(var, Var) and var.constant is not None:

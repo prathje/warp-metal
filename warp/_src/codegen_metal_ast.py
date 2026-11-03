@@ -1996,6 +1996,7 @@ def _inline_one_call(
                 "enable_backward": False,
                 "output_arch": None,
                 "block_dim": 256,
+                "metal_backend": True,
             },
         )
 
@@ -2525,6 +2526,7 @@ def _ensure_func_backward_built(fn_overload) -> None:
             "enable_backward": True,
             "output_arch": None,
             "block_dim": 256,
+            "metal_backend": True,
         },
     )
 
