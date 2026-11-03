@@ -227,6 +227,91 @@ class TestMetalR14Fixes(unittest.TestCase):
         snippet = _rev_func_snippet(kernels, (0,))
         _run_with_metal_native(self, snippet, timeout=600)
 
+    def test_reversed_range_in_func_overloads_generics_custom_grad_match_cpu(self):
+        # Function shapes the lowering must resolve against the callee's own
+        # constants: closure-captured steps, a func-local constant step while
+        # the caller has a same-named constant, overloads of one name, a
+        # generic func instantiated for float and vec3, and a @wp.func_grad
+        # whose custom adjoint iterates reversed ranges inside a kernel loop.
+        kernels = """
+        from typing import Any
+
+        def make_rev(step):
+            @wp.func
+            def f(x: wp.array[float], t: int, a: int, b: int):
+                acc = float(0.0)
+                for i in reversed(range(a, b, step)):
+                    acc = acc * 0.5 + x[t * N + widx(i)] * float(widx(i) + 1)
+                return acc
+            return f
+
+        rev_p2 = make_rev(2)
+        rev_m3 = make_rev(-3)
+
+        @wp.func
+        def rev_local(x: wp.array[float], t: int, a: int, b: int):
+            s = 3
+            acc = float(0.0)
+            for i in reversed(range(a, b, s)):
+                acc = acc * 0.5 + x[t * N + widx(i)]
+            return acc
+
+        @wp.func
+        def rev_ov(x: wp.array[float], t: int, a: int, b: int):
+            acc = float(0.0)
+            for i in reversed(range(a, b, -2)):
+                acc = acc * 0.5 + x[t * N + widx(i)]
+            return acc
+
+        @wp.func
+        def rev_ov(x: wp.array[float], t: int, a: int, b: int, s: int):
+            acc = float(0.0)
+            for i in reversed(range(a, b, s)):
+                acc = acc * 0.25 + x[t * N + widx(i + 1)]
+            return acc
+
+        @wp.func
+        def rev_gen(v: Any, x: wp.array[float], t: int, a: int, b: int, s: int):
+            acc = v * 0.0
+            for i in reversed(range(a, b, s)):
+                acc = acc * 0.5 + v * x[t * N + widx(i)]
+            return acc
+
+        @wp.func
+        def cg(v: float, a: int, b: int, s: int):
+            acc = float(0.0)
+            for i in range(a, b, s):
+                acc += v * float(widx(i) + 1)
+            return acc
+
+        @wp.func_grad(cg)
+        def adj_cg(v: float, a: int, b: int, s: int, adj_ret: float):
+            c = float(1.0)
+            for i in reversed(range(a, b, s)):
+                wp.adjoint[v] += adj_ret * c * float(widx(i) + 1)
+                c = c * 0.5
+            for i in reversed(range(a, b, -2)):
+                wp.adjoint[v] += adj_ret * 0.25 * float(i)
+
+        @wp.kernel(module="unique")
+        def k_shapes(A: wp.array[int], B: wp.array[int], S: wp.array[int], x: wp.array[float], y: wp.array[float]):
+            t = wp.tid()
+            s = -1
+            acc = rev_p2(x, t, A[t], B[t]) + 3.0 * rev_m3(x, t, B[t], A[t]) + rev_local(x, t, A[t], B[t])
+            for i in reversed(range(A[t], B[t], s)):
+                acc += x[t * N + widx(i)] * 0.125
+            acc += rev_ov(x, t, A[t], B[t]) + rev_ov(x, t, B[t], A[t], S[t])
+            v = rev_gen(wp.vec3(1.0, 2.0, 3.0), x, t, B[t], A[t], S[t])
+            acc += rev_gen(1.5, x, t, A[t], B[t], S[t]) + v[0] + v[1] + v[2]
+            for j in range(3):
+                acc += cg(x[t * N + j], A[t], B[t], S[t]) + 2.0 * cg(x[t * N + j + 5], B[t], A[t], S[t])
+            y[t] = acc
+
+        KERNELS = (k_shapes,)
+        """
+        snippet = _rev_func_snippet(kernels, (-3, -1, 0, 2))
+        _run_with_metal_native(self, snippet, timeout=600)
+
     def test_msl_and_cache_keys_independent_of_hash_seed(self):
         with tempfile.TemporaryDirectory(prefix="warp_metal_r14_det_") as tmp:
             path = os.path.join(tmp, "det.py")
