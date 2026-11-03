@@ -20,7 +20,7 @@ The CUDA/CPU backends pass a host or device ``HashGrid_t*`` as the
 pointers, so — exactly like ``metal_bvh.py`` — the Metal model is:
 
 * Build the cell tables ON THE GPU with ordinary Warp kernels (a counting
-  sort): per-point cell index (same ``floor(p * cell_width_inv)`` +
+  sort): per-point cell index (same clamped ``floor(p * cell_width_inv)`` +
   non-negative modulo math as ``hash_grid_index()``), a per-cell
   histogram via ``atomic_add``, a two-level exclusive scan over the cells,
   an atomic scatter of point ids into their cell ranges, and finally a
@@ -64,6 +64,21 @@ _HASH_GRID_DESC_NBYTES = struct.calcsize(_HASH_GRID_DESC_FMT)
 _SCAN_BLOCK = 1024
 
 
+@warp.func
+def _hg_cell_coord(v: warp.float32):
+    # Mirrors hash_grid_cell_coord() in warp/native/hashgrid.h (GH-2163):
+    # floor, then clamp to [INT_MIN, INT_MAX - 1] and map NaN to 0. float(INT_MAX)
+    # rounds up to 2^31, so compare against the exact bounds -2^31 and 2^31.
+    c = warp.floor(v)
+    if c >= 2147483648.0:
+        return 2147483646
+    if c >= -2147483648.0:
+        return int(c)
+    if c < -2147483648.0:
+        return -2147483647 - 1
+    return 0
+
+
 @warp.kernel(enable_backward=False)
 def _hg_count_cells(
     points: warp.array(dtype=warp.vec3),
@@ -74,13 +89,13 @@ def _hg_count_cells(
     point_cell: warp.array(dtype=warp.int32),
     counts: warp.array(dtype=warp.int32),
 ):
-    # Mirrors hash_grid_index() in warp/native/hashgrid.h (GH-2119): floor
-    # toward -inf, then a non-negative modulo of the grid dims.
+    # Mirrors hash_grid_index() in warp/native/hashgrid.h (GH-2119, GH-2163):
+    # clamped floor toward -inf, then a non-negative modulo of the grid dims.
     i = warp.tid()
     p = points[i]
-    cx = int(warp.floor(p[0] * cell_width_inv)) % dim_x
-    cy = int(warp.floor(p[1] * cell_width_inv)) % dim_y
-    cz = int(warp.floor(p[2] * cell_width_inv)) % dim_z
+    cx = _hg_cell_coord(p[0] * cell_width_inv) % dim_x
+    cy = _hg_cell_coord(p[1] * cell_width_inv) % dim_y
+    cz = _hg_cell_coord(p[2] * cell_width_inv) % dim_z
     if cx < 0:
         cx += dim_x
     if cy < 0:

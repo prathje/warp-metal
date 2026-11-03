@@ -7184,6 +7184,22 @@ inline int wp_hash_grid_index(const thread wp_hash_grid_desc_t& grid, int x, int
     if (cz < 0) cz += grid.dim_z;
     return cz * (grid.dim_x * grid.dim_y) + cy * grid.dim_x + cx;
 }
+// Mirrors hash_grid_cell_coord() in warp/native/hashgrid.h (GH-2163): floor,
+// then clamp to [INT_MIN, INT_MAX - 1] (infinities included) and map NaN to 0,
+// so traversal can step one cell past any end coordinate without overflowing.
+// float(INT_MAX) rounds up to 2^31, so compare against the exact bounds.
+inline int wp_hash_grid_cell_coord(float v) {
+    const float c = metal::floor(v);
+    if (c >= 2147483648.0f) return 2147483646;
+    if (c >= -2147483648.0f) return int(c);
+    if (c < -2147483648.0f) return int(-2147483647 - 1);
+    return 0;
+}
+// Mirrors hash_grid_query_end(): limit a large radius to one pass over each
+// dimension, comparing in 64 bits (start + dim - 1 overflows near INT_MAX).
+inline int wp_hash_grid_query_end(int start, int end, int dim) {
+    return long(end) - long(start) >= long(dim) ? start + (dim - 1) : end;
+}
 struct wp_hash_grid_query_t {
     int x_start;
     int y_start;
@@ -7204,15 +7220,15 @@ inline wp_hash_grid_query_t wp_hash_grid_query(ulong id, float3 pos, float radiu
     query.grid = wp_hash_grid_get_desc(id);
     query.current = 0;
     const float cell_width_inv = query.grid.cell_width_inv;
-    query.x_start = int(metal::floor((pos.x - radius) * cell_width_inv));
-    query.y_start = int(metal::floor((pos.y - radius) * cell_width_inv));
-    query.z_start = int(metal::floor((pos.z - radius) * cell_width_inv));
-    query.x_end = metal::min(int(metal::floor((pos.x + radius) * cell_width_inv)),
-                             query.x_start + query.grid.dim_x - 1);
-    query.y_end = metal::min(int(metal::floor((pos.y + radius) * cell_width_inv)),
-                             query.y_start + query.grid.dim_y - 1);
-    query.z_end = metal::min(int(metal::floor((pos.z + radius) * cell_width_inv)),
-                             query.z_start + query.grid.dim_z - 1);
+    query.x_start = wp_hash_grid_cell_coord((pos.x - radius) * cell_width_inv);
+    query.y_start = wp_hash_grid_cell_coord((pos.y - radius) * cell_width_inv);
+    query.z_start = wp_hash_grid_cell_coord((pos.z - radius) * cell_width_inv);
+    query.x_end = wp_hash_grid_query_end(
+        query.x_start, wp_hash_grid_cell_coord((pos.x + radius) * cell_width_inv), query.grid.dim_x);
+    query.y_end = wp_hash_grid_query_end(
+        query.y_start, wp_hash_grid_cell_coord((pos.y + radius) * cell_width_inv), query.grid.dim_y);
+    query.z_end = wp_hash_grid_query_end(
+        query.z_start, wp_hash_grid_cell_coord((pos.z + radius) * cell_width_inv), query.grid.dim_z);
     query.x = query.x_start;
     query.y = query.y_start;
     query.z = query.z_start;
