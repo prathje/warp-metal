@@ -90,7 +90,7 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return value not in ("0", "false", "off")
 
 
-version: str = "1.19.0rc1"
+version: str = "1.19.0"
 """Warp version string"""
 
 verify_fp: bool = False
