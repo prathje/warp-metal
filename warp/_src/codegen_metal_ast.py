@@ -921,6 +921,22 @@ def lower_reverse_ranges(sections: list[list[str]], const_ints: dict[str, int], 
     defs: dict[str, tuple[str, str, str]] = {}
     out: list[str] = []
     out_bounds: list[int] = []
+
+    def _opens_loop(i: int, dst: str) -> bool:
+        # Loop-carried copies may sit between the range and its label
+        # (see ``_hoist_pre_loop_assigns``).
+        for line_ in lines[i + 1 :]:
+            if _is_inert_line(line_):
+                continue
+            if (
+                _PRE_LOOP_ASSIGN.match(line_)
+                and not _RANGE_LINE.match(line_)
+                and not _ITER_REVERSE_LINE.match(line_)
+                and not re.search(rf"\bvar_{dst}\b", line_)
+            ):
+                continue
+            return bool(_START_FOR_LABEL.match(line_))
+        return False
     for i, line in enumerate(lines):
         while len(out_bounds) < len(bounds_at) and bounds_at[len(out_bounds)] == i:
             out_bounds.append(len(out))
@@ -931,21 +947,7 @@ def lower_reverse_ranges(sections: list[list[str]], const_ints: dict[str, int], 
                 defs[m.group("dst")] = bounds
                 # Keep it only when it opens a real forward loop; standing
                 # alone it is just the record the reverse pass reads.
-                # Loop-carried copies may sit between the range and its label
-                # (see ``_hoist_pre_loop_assigns``).
-                nxt = ""
-                for line_ in lines[i + 1 :]:
-                    if _is_inert_line(line_):
-                        continue
-                    if (
-                        _PRE_LOOP_ASSIGN.match(line_)
-                        and not _RANGE_LINE.match(line_)
-                        and not re.search(rf"\bvar_{m.group('dst')}\b", line_)
-                    ):
-                        continue
-                    nxt = line_
-                    break
-                if not _START_FOR_LABEL.match(nxt):
+                if not _opens_loop(i, m.group("dst")):
                     continue
             out.append(line)
             continue
@@ -965,21 +967,54 @@ def lower_reverse_ranges(sections: list[list[str]], const_ints: dict[str, int], 
             )
         start, stop, step = bounds
         k = _static_int(step, const_ints)
-        if k is None:
-            raise MetalCodegenError(
-                f"reverse-mode loop in {what}: the loop step ({step}) is not a compile-time "
-                f"constant, so the reversed iteration bounds cannot be computed"
-            )
         # Mirrors ``wp::iter_reverse`` in warp/native/range.h. Integer division
         # truncates toward zero in both C++ and MSL, so the expression carries
-        # over unchanged.
+        # over unchanged. An empty forward range (including step == 0) reverses
+        # to an empty range (GH-2046): with |step| > 1 the truncating division
+        # alone would yield one spurious iteration at ``start``.
         if k == 0:
             rev_start, rev_stop, rev_step = "0", "0", "1"  # degenerate: empty
-        else:
+        elif k is not None:
             adjust = -1 if k > 0 else 1
             rev_start = f"(({start}) + (({stop}) - ({start}) {'-' if adjust < 0 else '+'} 1) / {k} * {k})"
             rev_stop = f"(({start}) - ({k}))"
             rev_step = str(-k)
+            if abs(k) > 1:
+                nonempty = f"(({start}) < ({stop}))" if k > 0 else f"(({start}) > ({stop}))"
+                rev_start = f"({nonempty} ? {rev_start} : ({start}))"
+                rev_stop = f"({nonempty} ? {rev_stop} : ({start}))"
+        elif not re.fullmatch(r"-?var_\w+", step.strip()):
+            raise MetalCodegenError(
+                f"reverse-mode loop in {what}: the loop step ({step}) is neither a compile-time "
+                f"constant nor a local, so the reversed iteration bounds cannot be computed"
+            )
+        else:
+            # Runtime step (``range(a, b, s)`` with a kernel argument ``s``):
+            # the same formula with the sign tests at run time. The division
+            # only runs on the non-empty branch, so a zero step never divides;
+            # the for-loop fold gives the runtime step its direction test
+            # (``_fix_dynamic_step_for_loops``), where ``start == stop`` runs
+            # no iteration for either sign or a zero step.
+            s_, b_, k_ = f"({start})", f"({stop})", f"({step})"
+            pos = f"({k_} > 0 && {s_} < {b_})"
+            neg = f"({k_} < 0 && {s_} > {b_})"
+            rev_start = (
+                f"({pos} ? ({s_} + ({b_} - {s_} - 1) / {k_} * {k_}) : "
+                f"({neg} ? ({s_} + ({b_} - {s_} + 1) / {k_} * {k_}) : {s_}))"
+            )
+            rev_stop = f"(({pos} || {neg}) ? ({s_} - {k_}) : {s_})"
+            # A bare ``-var_X`` keeps the for header in the shape the step
+            # passes match (``[^)]+``); reversing a reversed range
+            # (the adjoint of ``reversed(range(...))``) negates it back.
+            step_ = step.strip()
+            rev_step = step_[1:] if step_.startswith("-") else f"-{step_}"
+        # The reversed range can itself be reversed again (the adjoint of an
+        # in-kernel ``reversed(range(...))``), so record its bounds too.
+        defs[m.group("dst")] = (rev_start, rev_stop, rev_step)
+        if not _opens_loop(i, m.group("dst")):
+            # The replay of an in-kernel ``reversed(range(...))``: only the
+            # record the reverse pass reopens, like a standing ``wp::range``.
+            continue
         out.append(f"{m.group('indent')}var_{m.group('dst')} = wp::range({rev_start}, {rev_stop}, {rev_step});")
 
     while len(out_bounds) < len(bounds_at):
