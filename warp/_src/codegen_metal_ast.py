@@ -1923,6 +1923,26 @@ def assemble_adjoint_body(
     return [*decls, *replay_nodes, *reverse_nodes], replay_skip | reverse_skip
 
 
+def _lower_forward_reverse_ranges(lines: list[str], adj, what: str) -> list[str]:
+    """Resolve ``reversed(range(...))`` in an inlined ``@wp.func`` forward body.
+
+    The kernel's own forward body goes through :func:`lower_reverse_ranges`
+    in ``generate_msl_kernel``; a callee body is spliced in later, so its
+    ``wp::iter_reverse`` openers need the same lowering against the callee's
+    own constants (before its locals are mangled). Bodies without one are
+    returned unchanged.
+    """
+    if not any("iter_reverse" in ln for ln in lines):
+        return lines
+    const_ints = {
+        str(v.label): v.constant
+        for v in adj.variables
+        if isinstance(v.constant, int) and not isinstance(v.constant, bool)
+    }
+    (lines,) = lower_reverse_ranges([lines], const_ints, what)
+    return lines
+
+
 def _inline_one_call(
     fn_overload,
     caller_args: tuple[str, ...],
@@ -1988,6 +2008,7 @@ def _inline_one_call(
 
     _normalize_adj_ir(fn_overload.adj)
     fn_lines = [_demote_f64_value_tokens(ln) for ln in fn_overload.adj.blocks[0].body_forward]
+    fn_lines = _lower_forward_reverse_ranges(fn_lines, fn_overload.adj, repr(fn_overload.key))
 
     # Build the substitution map.
     inline_id = _next_inline_id()
@@ -2832,7 +2853,7 @@ def _inline_custom_grad_call(
         else:
             subs[f"var_{pname}"] = adj_rets[i - n_params]
     param_set = set(gparams)
-    body = list(gadj.blocks[0].body_forward)
+    body = _lower_forward_reverse_ranges(list(gadj.blocks[0].body_forward), gadj, repr(fn_overload.key))
     for var in gadj.variables:
         if var.label in param_set:
             continue
