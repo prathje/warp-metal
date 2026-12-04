@@ -7930,6 +7930,21 @@ _MISC_MATH_HELPERS: dict[str, str] = {
         "        expected = compare;\n"
         "    }\n"
         "    return compare;\n"
+        "}\n"
+        # Floats compare bit patterns, like CUDA's atomicCAS and Warp >= 1.20 on
+        # CPU (GH-2236): -0.0 does not match 0.0, and a stored NaN matches the
+        # same NaN bits. A float ``!=`` would also spin forever on -0.0 / 0.0.
+        "inline float wp_atomic_cas(device metal::atomic<float>* p, float compare, float value, "
+        "metal::memory_order o = metal::memory_order_relaxed) {\n"
+        "    device atomic_uint* u = (device atomic_uint*)p;\n"
+        "    const uint c = as_type<uint>(compare);\n"
+        "    uint expected = c;\n"
+        "    while (!atomic_compare_exchange_weak_explicit(u, &expected, as_type<uint>(value), "
+        "metal::memory_order_relaxed, metal::memory_order_relaxed)) {\n"
+        "        if (expected != c) { return as_type<float>(expected); }\n"
+        "        expected = c;\n"
+        "    }\n"
+        "    return compare;\n"
         "}"
     ),
     # Unconditional swap; returns the previous value, like Warp's.
