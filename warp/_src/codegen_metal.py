@@ -18002,6 +18002,10 @@ class MetalKernelArtifact:
     # Adjoint artifact of a kernel with tile stores: their adjoints consume
     # (read, then zero) the stored array's gradient once per block.
     lane_tile_store_adjoint: bool = False
+    # Serial-model kernel that reads a ``wp.tile()`` of a per-thread value
+    # across lanes (see ``_lane_value_tile_crosses_lanes``): per-lane runs
+    # would see one lane where CUDA sees the block, so such launches raise.
+    lane_value_tile: bool = False
     # Serial-model kernel calling ``wp.tile_from_thread``: every thread is its
     # own block, so a broadcast from another lane cannot be honoured; the
     # launcher refuses ``block_dim > 1`` (see ``_lane_broadcast_launch_error``).
@@ -23963,6 +23967,7 @@ def _generate_msl_kernel_uncached(
         lane_tile_atomics=_ir_matches(adj, _TILE_ATOMIC_IR_PAT),
         lane_uses_block_dim=_ir_matches(adj, _BLOCK_DIM_IR_PAT),
         lane_tile_store_adjoint=adjoint and _ir_matches(adj, _TILE_STORE_IR_PAT),
+        lane_value_tile=coop_block_n == 0 and _lane_value_tile_crosses_lanes(adj),
         tile_block_fold=not _lane_unfold
         and (
             "builtin_block_dim" in "\n".join(adj.blocks[0].body_forward)
@@ -27473,6 +27478,71 @@ _TILE_ATOMIC_IR_PAT = re.compile(r"\bwp::tile_atomic_\w*\s*[<(]")
 _BLOCK_DIM_IR_PAT = re.compile(r"\bbuiltin_block_dim\s*\(")
 _TILE_STORE_IR_PAT = re.compile(r"\bwp::tile_(?:store|scatter)\w*\s*[<(]")
 _TID_ARGS_PAT = re.compile(r"\bbuiltin_tid([23])d\s*\(([^()]*)\)")
+# Ops that keep a ``wp.tile(x)`` tile lane-local: element-wise tile math and
+# ``wp.untile``. Anything else that reads it (reductions, scans, extracts,
+# stores, user functions, ...) sees the whole block on CUDA.
+_LANE_LOCAL_TILE_OPS = frozenset(
+    {
+        "untile",
+        "tile_map",
+        "tile_unary_map",
+        "tile_binary_map",
+        "tile_add",
+        "tile_sub",
+        "tile_mul",
+        "tile_div",
+        "tile_neg",
+        "tile_astype",
+        "copy",
+        "assign",
+    }
+)
+_IR_LHS_OP_PAT = re.compile(r"^\s*var_(\w+)\s*=\s*wp::(\w+)\s*[<(]")
+_IR_VAR_PAT = re.compile(r"\bvar_(\w+)\b")
+
+
+def _lane_value_tile_crosses_lanes(adj, seen=None) -> bool:
+    """Whether ``adj`` (or a user function it calls) reads a ``wp.tile(x)`` across lanes.
+
+    ``wp.tile(x)`` of a per-thread value is a ``(block_dim,)`` tile of every
+    lane's ``x`` on CUDA, but holds a single value wherever a block runs as
+    one thread (CPU, and Metal when it runs an explicit lane dim per lane).
+    Element-wise math and ``wp.untile`` cannot tell the difference; any other
+    consumer can.
+    """
+    if seen is None:
+        seen = set()
+    if id(adj) in seen:
+        return False
+    seen.add(id(adj))
+    lines = [
+        ln
+        for block in getattr(adj, "blocks", None) or ()
+        for ln in block.body_forward
+        if not ln.lstrip().startswith("//")
+    ]
+    tiles = {m.group(1) for ln in lines for m in _TILE_BUILTIN_TILE_PAT.finditer(ln)}
+    changed = bool(tiles)
+    while changed:
+        changed = False
+        for ln in lines:
+            if _TILE_BUILTIN_TILE_PAT.search(ln):
+                continue
+            m = _IR_LHS_OP_PAT.match(ln)
+            lhs = m.group(1) if m else None
+            reads = {v for v in _IR_VAR_PAT.findall(ln) if v != lhs}
+            if not reads & tiles:
+                continue
+            if m is None or m.group(2) not in _LANE_LOCAL_TILE_OPS:
+                return True
+            if m.group(2) != "untile" and lhs not in tiles:
+                tiles.add(lhs)
+                changed = True
+    for func in getattr(adj, "called_user_functions", None) or ():
+        func_adj = getattr(func, "adj", None)
+        if func_adj is not None and _lane_value_tile_crosses_lanes(func_adj, seen):
+            return True
+    return False
 
 
 def _lane_tid_arity(adj) -> int:
@@ -27557,6 +27627,14 @@ def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
             f"{where} Its backward pass runs every lane as its own block, so each lane would consume the "
             "gradient of the tile store that CPU and CUDA consume once per block; use wp.launch_tiled or "
             "move the lane-dependent code out of the differentiated kernel."
+        )
+    if getattr(artifact, "lane_value_tile", False):
+        raise MetalCodegenError(
+            f"{where} It also reads a wp.tile() of a per-thread value across lanes (a reduction, scan, extract "
+            "or store), which holds every lane of the block on CUDA but only the running lane when each lane "
+            "runs as its own block, so the result would silently differ from CUDA. Use wp.launch_tiled "
+            "with lane-strided loops over wp.block_dim(), or launch with block_dim=32 if every tile op of the "
+            "kernel has a cooperative Metal lowering."
         )
     if len(dims) > 3:
         raise MetalCodegenError(f"{where} Metal cannot keep the lane dim of a 4-D launch.")
