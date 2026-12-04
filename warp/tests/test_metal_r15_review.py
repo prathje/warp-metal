@@ -136,6 +136,55 @@ class TestMetalLaneValueTile(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=240)
 
+    def test_one_dimensional_block_launches_refuse_lane_value_tiles(self):
+        # wp.launch(k, dim=B, block_dim=B) has no lane dim to fold: CUDA reduces
+        # the block, Metal (serial model) would reduce one thread per block.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            from warp._src.codegen_metal import MetalCodegenError
+
+            @wp.kernel(module="unique")
+            def k_scan(x: wp.array[float], out: wp.array[float]):
+                lane = wp.tid()
+                v = x[lane]
+                s = wp.tile_scan_exclusive(wp.tile(v))
+                out[lane] = wp.tile_extract(s, lane)
+
+            @wp.kernel(module="unique")
+            def k_plain(x: wp.array[float], out: wp.array[float]):
+                i = wp.tid()
+                v = x[i]
+                out[i] = wp.untile(wp.tile(v) * 2.0)
+
+            xs = np.arange(64, dtype=np.float32) + 1.0
+            dev = "metal:0"
+            x = wp.array(xs, device=dev)
+            out = wp.zeros(64, dtype=float, device=dev)
+            for kwargs in ({"block_dim": 64}, {}):  # explicit and default (256) block_dim
+                try:
+                    wp.launch(k_scan, dim=64, inputs=[x, out], device=dev, **kwargs)
+                    wp.synchronize_device(dev)
+                except MetalCodegenError as e:
+                    assert "wp.tile() of a per-thread value" in str(e), e
+                else:
+                    raise AssertionError(f"expected MetalCodegenError ({kwargs}), got {out.numpy()[-4:]}")
+            # block_dim=1 asks for per-thread tiles: allowed, same as CPU
+            res = {}
+            for d in ("cpu", dev):
+                xd = wp.array(xs, device=d)
+                o = wp.zeros(64, dtype=float, device=d)
+                wp.launch(k_scan, dim=64, inputs=[xd, o], block_dim=1, device=d)
+                o2 = wp.zeros(64, dtype=float, device=d)
+                wp.launch(k_plain, dim=64, inputs=[xd, o2], block_dim=64, device=d)
+                res[d] = (o.numpy(), o2.numpy())
+            np.testing.assert_array_equal(res[dev][0], res["cpu"][0])
+            np.testing.assert_array_equal(res[dev][1], xs * 2.0)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=240)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -23967,7 +23967,7 @@ def _generate_msl_kernel_uncached(
         lane_tile_atomics=_ir_matches(adj, _TILE_ATOMIC_IR_PAT),
         lane_uses_block_dim=_ir_matches(adj, _BLOCK_DIM_IR_PAT),
         lane_tile_store_adjoint=adjoint and _ir_matches(adj, _TILE_STORE_IR_PAT),
-        lane_value_tile=coop_block_n == 0 and _lane_value_tile_crosses_lanes(adj),
+        lane_value_tile=coop_block_n == 0 and not _lane_unfold and _lane_value_tile_crosses_lanes(adj),
         tile_block_fold=not _lane_unfold
         and (
             "builtin_block_dim" in "\n".join(adj.blocks[0].body_forward)
@@ -27650,6 +27650,18 @@ def _lane_tile_launch_error(kernel, block_dim: int) -> str:
     )
 
 
+def _lane_value_tile_launch_error(kernel, dim, block_dim: int) -> str:
+    return (
+        f"Kernel '{kernel.key}' reads a wp.tile() of a per-thread value across lanes (a reduction, scan, "
+        f"extract or store) and is launched with dim={dim}, block_dim={block_dim} without a foldable lane dim. "
+        "On CUDA that tile holds every lane of the block; Metal runs this kernel one thread per block, so the "
+        "tile would hold one lane and the result would silently differ from CUDA (CPU uses block width 1 "
+        "unless wp.config.enable_cpu_blocks is set). Use wp.launch_tiled with lane-strided loops over "
+        "wp.block_dim(), launch with block_dim=1 for per-thread semantics, or block_dim=32 if every tile op of "
+        "the kernel has a cooperative Metal lowering."
+    )
+
+
 def _lane_broadcast_launch_error(kernel, block_dim: int) -> str:
     return (
         f"Kernel '{kernel.key}' calls wp.tile_from_thread(), which broadcasts one lane's value to the whole "
@@ -28515,13 +28527,17 @@ def launch_metal_kernel_native(
     else:
         if getattr(artifact, "lane_broadcast", False) and block_dim > 1:
             raise RuntimeError(_lane_broadcast_launch_error(kernel, block_dim))
+        folded = False
         if getattr(artifact, "tile_block_fold", True) and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1:
             if getattr(artifact, "lane_tile_index", False):
                 raise RuntimeError(_lane_tile_launch_error(kernel, block_dim))
             if _lane_dim_folds(kernel, artifact, dim, dims, block_dim):
                 dims = dims[:-1]
+                folded = True
         elif artifact.native_lane_dependent and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1:
             raise RuntimeError(_native_lane_launch_error(kernel, block_dim))
+        if not folded and block_dim > 1 and getattr(artifact, "lane_value_tile", False):
+            raise MetalCodegenError(_lane_value_tile_launch_error(kernel, dim, block_dim))
         grid_x = dims[0]
         grid_y = dims[1] if len(dims) >= 2 else 1
         grid_z = dims[2] if len(dims) >= 3 else 1
@@ -29341,6 +29357,10 @@ def _launch_metal_kernel(
             raise RuntimeError(_lane_tile_launch_error(kernel, block_dim))
         if _lane_dim_folds(kernel, artifact, dim, dims, block_dim):
             dims = dims[:-1]
+        elif getattr(artifact, "lane_value_tile", False):
+            raise MetalCodegenError(_lane_value_tile_launch_error(kernel, dim, block_dim))
+    elif coop_block_n == 0 and block_dim > 1 and getattr(artifact, "lane_value_tile", False):
+        raise MetalCodegenError(_lane_value_tile_launch_error(kernel, dim, block_dim))
     elif (
         getattr(artifact, "native_lane_dependent", False) and len(dims) > 1 and dims[-1] == block_dim and block_dim > 1
     ):
