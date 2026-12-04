@@ -185,6 +185,39 @@ class TestMetalLaneValueTile(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=240)
 
 
+class TestMetalErfcinvTail(unittest.TestCase):
+    @unittest.skipUnless(_is_apple_silicon() and _has_mlx(), "Metal backend requires Apple Silicon + MLX")
+    def test_erfcinv_small_arguments_match_cpu(self):
+        # Warp 1.20 (GH-2201) forms the erfcinv tails from log(x / 2); Metal
+        # used erfinv(1 - x), which returned inf for x < ~6e-8.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.kernel(module="unique")
+            def k(x: wp.array[float], y: wp.array[float]):
+                i = wp.tid()
+                y[i] = wp.erfcinv(x[i])
+
+            rng = np.random.default_rng(1)
+            xs = np.concatenate([[0.0, 2.0, -0.1, 2.1, np.nan, 1.0, 1e-30, 1e-20, 1e-10, 1e-7, 1e-6, 0.2706706,
+                                  1.7293294, 2.0 - 1e-7],
+                                 10.0 ** rng.uniform(-37, 0.3, 2000), rng.uniform(0.0, 2.0, 2000)]).astype(np.float32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                x = wp.array(xs, device=dev)
+                y = wp.zeros(len(xs), dtype=float, device=dev)
+                wp.launch(k, dim=len(xs), inputs=[x, y], device=dev)
+                res[dev] = y.numpy()
+            c, m = res["cpu"], res["metal:0"]
+            np.testing.assert_array_equal(np.isnan(m), np.isnan(c))
+            fin = np.isfinite(c)
+            np.testing.assert_array_equal(m[~fin & ~np.isnan(c)], c[~fin & ~np.isnan(c)])
+            np.testing.assert_allclose(m[fin], c[fin], rtol=2e-6, atol=0)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=240)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
