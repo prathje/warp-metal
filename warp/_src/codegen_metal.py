@@ -18938,6 +18938,9 @@ def _normalize_ir_lines(lines: list[str]) -> list[str]:
     return out
 
 
+_IR_VALUE_CALL_PAT = re.compile(r"\bwp::(adj_)?value\s*\(")
+
+
 def _normalize_adj_ir(adj, seen=None) -> None:
     """Normalise the IR of ``adj`` and every user function it calls, in place."""
     if seen is None:
@@ -18961,6 +18964,13 @@ def _normalize_adj_ir(adj, seen=None) -> None:
                         for n in _MTP_LABEL_PAT.findall(ln):
                             start = max(start, int(n))
         _METAL_TMP_COUNTER[0] = start
+        # ``wp.value(x)`` (Warp >= 1.20) is the identity on plain floats, its
+        # adjoint passes the gradient through: lower both as ``copy``.
+        for block in blocks:
+            for attr in ("body_forward", "body_replay", "body_reverse"):
+                lines = getattr(block, attr, None)
+                if lines and any("value" in ln for ln in lines):
+                    lines[:] = [_IR_VALUE_CALL_PAT.sub(r"wp::\1copy(", ln) for ln in lines]
         # ``body_reverse`` is stored in forward order but consumed reversed (and
         # loop recompute blocks are spliced in pre-reversed), so normalise it in
         # consumption order to keep multi-line expansions correctly ordered.
