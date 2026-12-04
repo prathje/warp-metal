@@ -2869,7 +2869,8 @@ class Adjoint:
 
     def load(adj, var):
         if is_reference(var.type):
-            if var.element_source is None:
+            # The Metal backend has no wide-load path and translates the plain load.
+            if var.element_source is None or adj.builder_options.get("metal_backend", False):
                 var = adj.add_builtin_call("load", [var])
             else:
                 array, ndim = var.element_source
@@ -3803,7 +3804,9 @@ class Adjoint:
 
     def begin_else(adj, cond):
         # Reference guards can emit loads between branches; keep them as paired ifs.
-        if is_reference(cond.type):
+        # The Metal backend translates paired ifs; a value guard is never reassigned
+        # inside the branches (emit_If snapshots named guards), so both forms agree.
+        if is_reference(cond.type) or adj.builder_options.get("metal_backend", False):
             cond = adj.load(cond)
             adj.add_forward(f"if (!{cond.emit()}) {{")
         else:
@@ -4036,7 +4039,12 @@ class Adjoint:
                     adj.eval(stmt)
             return None
 
-        if not is_reference(cond.type) and any(var is cond for var in adj.symbols.values()):
+        if (
+            not is_reference(cond.type)
+            # The Metal backend tests array guards on the argument itself and cannot copy them.
+            and not (is_array(cond.type) and adj.builder_options.get("metal_backend", False))
+            and any(var is cond for var in adj.symbols.values())
+        ):
             # A dynamic loop can overwrite a named value guard. Snapshot it so branch
             # execution, merging, and reverse guards share the same decision. Unnamed
             # guards cannot be overwritten, and extra copies can slow CUDA compilation.

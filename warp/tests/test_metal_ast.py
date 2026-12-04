@@ -55,8 +55,10 @@ from warp._src.codegen_metal_ast import (
 
 
 def _kernel_ir(kernel) -> list[str]:
-    """Build a kernel's IR (forward only) and return the body lines."""
-    kernel.adj.build(builder=None, default_builder_options={"enable_backward": False})
+    """Build a kernel's Metal IR (forward only) and return the body lines."""
+    # ``metal_backend`` as in the Metal build: Warp >= 1.20 emits ``else {`` and
+    # wide array loads otherwise, which only the CPU/CUDA compilers consume.
+    kernel.adj.build(builder=None, default_builder_options={"enable_backward": False, "metal_backend": True})
     return kernel.adj.blocks[0].body_forward
 
 
