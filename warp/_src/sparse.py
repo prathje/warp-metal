@@ -1397,8 +1397,6 @@ def _bsr_set_from_triplets_native(
             dest_offsets,
             dest_columns,
         )
-        if refresh_nnz_transfer:
-            dest._refresh_nnz_transfer_if_pending()
         return
 
     if _use_host_native_op(device):
@@ -3342,7 +3340,6 @@ def _bsr_set_transpose_metal(dest: BsrMatrix, src: BsrMatrix, src_scale: Any, nn
     from warp._src.metal_sparse import bsr_transpose_topology_metal  # noqa: PLC0415
 
     block_index_map = bsr_transpose_topology_metal(src, dest, nnz)
-    dest._refresh_nnz_transfer_if_pending()
     _bsr_set_compact_row_counts(dest)
     wp.launch(
         _bsr_transpose_values,
