@@ -8362,6 +8362,58 @@ inline void wp_eig3(float3x3 A, thread float3x3& Q, thread float3& d) {
     Q = float3x3(float3(q11, q21, q31), float3(q12, q22, q32), float3(q13, q23, q33));
     d = float3(u11, u22, u33);
 }
+// svd2 follows Warp >= 1.20 (GH-1734): a repeated singular value is a scaled
+// rotation/reflection (U = A / sigma, V = I), the smaller eigenvalue of A^T A
+// is clamped at zero, and inputs whose squares under/overflow are solved
+// after dividing A by its largest absolute entry.
+inline void wp_svd2_core(float a11, float a12, float a21, float a22,
+                         thread float& u11, thread float& u12, thread float& u21, thread float& u22,
+                         thread float& s1, thread float& s2,
+                         thread float& v11, thread float& v12, thread float& v21, thread float& v22) {
+    float ATA11 = a11 * a11 + a21 * a21;
+    float ATA12 = a11 * a12 + a21 * a22;
+    float ATA22 = a12 * a12 + a22 * a22;
+    float trace = ATA11 + ATA22;
+    float diff = ATA11 - ATA22;
+    float discriminant = diff * diff + 4.0f * ATA12 * ATA12;
+    if (discriminant == 0.0f) {
+        float sigma = metal::sqrt(0.5f * trace);
+        float inv_sigma = 1.0f / sigma;
+        s1 = s2 = sigma;
+        v11 = v22 = 1.0f;
+        v12 = v21 = 0.0f;
+        u11 = a11 * inv_sigma;
+        u12 = a12 * inv_sigma;
+        u21 = a21 * inv_sigma;
+        u22 = a22 * inv_sigma;
+        return;
+    }
+    float sqrt_term = metal::sqrt(discriminant);
+    float lambda1 = (trace + sqrt_term) * 0.5f;
+    float lambda2 = metal::max((trace - sqrt_term) * 0.5f, 0.0f);
+    float inv_sigma1 = wp_svd_rsqrt(lambda1);
+    float sigma1 = 1.0f / inv_sigma1;
+    float sigma2 = metal::sqrt(lambda2);
+    float v1y = diff - sqrt_term + 2.0f * ATA12, v1x = diff + sqrt_term - 2.0f * ATA12;
+    float len1_sq = v1x * v1x + v1y * v1y;
+    if (len1_sq == 0.0f) {
+        v11 = 0.707106781186547524401f;
+        v21 = v11;
+    } else {
+        float inv_len1 = wp_svd_rsqrt(len1_sq);
+        v11 = v1x * inv_len1;
+        v21 = v1y * inv_len1;
+    }
+    v12 = -v21;
+    v22 = v11;
+    u11 = (a11 * v11 + a12 * v21) * inv_sigma1;
+    u21 = (a21 * v11 + a22 * v21) * inv_sigma1;
+    float det_sign = (a11 * a22 - a12 * a21) < 0.0f ? -1.0f : 1.0f;
+    u12 = -u21 * det_sign;
+    u22 = u11 * det_sign;
+    s1 = sigma1;
+    s2 = sigma2;
+}
 inline void wp_svd2(float2x2 A, thread float2x2& U, thread float2& sigma, thread float2x2& V) {
     float a11 = A[0][0], a12 = A[1][0];
     float a21 = A[0][1], a22 = A[1][1];
@@ -8372,38 +8424,20 @@ inline void wp_svd2(float2x2 A, thread float2x2& U, thread float2& sigma, thread
     float trace = ATA11 + ATA22;
     float diff = ATA11 - ATA22;
     float discriminant = diff * diff + 4.0f * ATA12 * ATA12;
-    if (discriminant == 0.0f) {
-        s1 = s2 = metal::sqrt(0.5f * trace);
-        u11 = v11 = 1.0f;
-        u12 = v12 = 0.0f;
-        u21 = v21 = 0.0f;
-        u22 = v22 = 1.0f;
-    } else {
-        float sqrt_term = metal::sqrt(discriminant);
-        float lambda1 = (trace + sqrt_term) * 0.5f;
-        float lambda2 = (trace - sqrt_term) * 0.5f;
-        float inv_sigma1 = wp_svd_rsqrt(lambda1);
-        float sigma1 = 1.0f / inv_sigma1;
-        float sigma2 = metal::sqrt(lambda2);
-        float v1y = diff - sqrt_term + 2.0f * ATA12, v1x = diff + sqrt_term - 2.0f * ATA12;
-        float len1_sq = v1x * v1x + v1y * v1y;
-        if (len1_sq == 0.0f) {
-            v11 = 0.707106781186547524401f;
-            v21 = v11;
+    if (trace < 1.0e-12f || trace > 3.40282347e38f || discriminant > 3.40282347e38f) {
+        float scale = metal::max(metal::max(metal::abs(a11), metal::abs(a12)), metal::max(metal::abs(a21), metal::abs(a22)));
+        if (scale == 0.0f) {
+            s1 = s2 = 0.0f;
+            u11 = v11 = u22 = v22 = 1.0f;
+            u12 = v12 = u21 = v21 = 0.0f;
         } else {
-            float inv_len1 = wp_svd_rsqrt(len1_sq);
-            v11 = v1x * inv_len1;
-            v21 = v1y * inv_len1;
+            wp_svd2_core(a11 / scale, a12 / scale, a21 / scale, a22 / scale,
+                         u11, u12, u21, u22, s1, s2, v11, v12, v21, v22);
+            s1 = s1 * scale;
+            s2 = s2 * scale;
         }
-        v12 = -v21;
-        v22 = v11;
-        u11 = (a11 * v11 + a12 * v21) * inv_sigma1;
-        u21 = (a21 * v11 + a22 * v21) * inv_sigma1;
-        float det_sign = (a11 * a22 - a12 * a21) < 0.0f ? -1.0f : 1.0f;
-        u12 = -u21 * det_sign;
-        u22 = u11 * det_sign;
-        s1 = sigma1;
-        s2 = sigma2;
+    } else {
+        wp_svd2_core(a11, a12, a21, a22, u11, u12, u21, u22, s1, s2, v11, v12, v21, v22);
     }
     U = float2x2(float2(u11, u21), float2(u12, u22));
     sigma = float2(s1, s2);
@@ -18972,6 +19006,22 @@ def _check_deterministic_mode_supported(kernel, adj) -> None:
         )
 
 
+# ``wp.tile_cholesky_inplace(..., zero_opposite=False)`` (Warp >= 1.20) emits a
+# second ``false`` template argument. The Metal Cholesky helpers always zero
+# the opposite triangle, so that request would silently differ from CPU/CUDA.
+_CHOL_INPLACE_KEEP_OPPOSITE_RE = re.compile(r"\bwp::tile_cholesky_inplace\s*<\s*\w+\s*,\s*(?:false|0)\s*>")
+
+
+def _check_unsupported_ir_forms(adj) -> None:
+    """Reject IR forms the Metal translators accept but would lower differently from CPU/CUDA."""
+    if _ir_matches(adj, _CHOL_INPLACE_KEEP_OPPOSITE_RE):
+        raise MetalCodegenError(
+            f"Kernel {adj.fun_name!r}: wp.tile_cholesky_inplace(..., zero_opposite=False) is not supported "
+            "on Metal devices (the Metal factorization always zeroes the opposite triangle). Use the default "
+            "zero_opposite=True, or run the kernel on a CPU or CUDA device."
+        )
+
+
 def _callee_ir_snapshot(adj) -> tuple:
     """``(func_adj, func_adj.blocks)`` for every user function ``adj`` calls, transitively."""
     out = []
@@ -19029,6 +19079,7 @@ def _build_metal_adj_ir(kernel, adj, bd: int, backward: bool) -> None:
     )
     _normalize_adj_ir(adj)
     _check_deterministic_mode_supported(kernel, adj)
+    _check_unsupported_ir_forms(adj)
     adj._metal_built_backward = backward
     adj._metal_ir_blocks = adj.blocks
     adj._metal_ir_callee_blocks = _callee_ir_snapshot(adj)
