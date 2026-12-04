@@ -5810,6 +5810,16 @@ class noncontiguous_array_base(Array[DType, NDim]):
                 self.device.context, ctype_ptr, self.type_id, cvalue_ptr, cvalue_size
             )
         else:
+            if self.device.is_metal:
+                # The fill runs on the host over the shared buffers: it would execute once at
+                # record time instead of replaying, and it must wait for queued GPU work.
+                if self.device.is_capturing:
+                    raise RuntimeError(
+                        f"fill_() on a {type(self).__name__} on a Metal device is not supported inside a "
+                        "Metal graph capture; fill the underlying contiguous array or move the fill "
+                        "outside the capture region."
+                    )
+                warp.synchronize_device(self.device)
             warp._src.context.runtime.core.wp_array_fill_host(ctype_ptr, self.type_id, cvalue_ptr, cvalue_size)
 
 
