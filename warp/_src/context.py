@@ -12885,8 +12885,17 @@ def launch(
         # adjoint-launch error above instead of silently replaying an empty
         # tape (which would leave all gradients at zero).
         if runtime.tape and record_tape:
-            frame = inspect.currentframe().f_back
-            caller = {"file": frame.f_code.co_filename, "lineno": frame.f_lineno, "func": frame.f_code.co_name}
+            # Same call-site lookup as the CPU/CUDA path below.
+            callsite = get_warp_function_callsite()
+            if callsite is None:
+                frame = inspect.currentframe().f_back
+                try:
+                    while frame.f_globals.get("__name__") == "warp._src.function_dispatch":
+                        frame = frame.f_back
+                    callsite = frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name
+                finally:
+                    del frame
+            caller = {"file": callsite[0], "lineno": callsite[1], "func": callsite[2]}
             runtime.tape.record_launch(
                 kernel, dim, max_blocks, inputs, outputs, device, block_dim, metadata={"caller": caller}
             )
