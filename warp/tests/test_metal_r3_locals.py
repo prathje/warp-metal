@@ -174,6 +174,62 @@ class TestMetalR3Locals(unittest.TestCase):
         )
         _run_with_metal_enabled(self, snippet, timeout=120)
 
+    def test_struct_arg_array_field_element_field_read(self):
+        # Newton's mesh recovery contacts (2026-11) read ``data.contacts[slot].thickness``:
+        # a field of an element of an array field of a struct kernel argument, also
+        # through a nested struct. The IR splits it into ``wp::address(var_S.contacts, i)``
+        # + ``&(ptr->thickness)``; the address must use the bound field array.
+        snippet = _snippet(
+            """
+            @wp.struct
+            class Item:
+                thickness: float
+                v: wp.vec3
+
+            @wp.struct
+            class Data:
+                keys: wp.array[int]
+                contacts: wp.array[Item]
+
+            @wp.struct
+            class Outer:
+                inner: Data
+                scale: float
+
+            @wp.func
+            def find(data: Data, slot: int) -> int:
+                if slot >= 0 and data.contacts[slot].thickness > 0.0:
+                    return slot
+                return -1
+
+            @wp.kernel
+            def k(recovery: Data, o: Outer, out: wp.array[int], outf: wp.array[float]):
+                i = wp.tid()
+                out[i] = find(recovery, i) + recovery.keys[i]
+                outf[i] = o.inner.contacts[i].thickness * o.scale + o.inner.contacts[i].v[1]
+
+            def run(dev):
+                items = np.zeros(4, dtype=Item.numpy_dtype())
+                items["thickness"] = [0.0, 1.0, 0.0, 2.0]
+                items["v"][:, 1] = [0.5, 0.25, 0.0, 1.0]
+                d = Data()
+                d.keys = wp.array([10, 20, 30, 40], dtype=int, device=dev)
+                d.contacts = wp.array(items, dtype=Item, device=dev)
+                o = Outer()
+                o.inner = d
+                o.scale = 0.5
+                out = wp.zeros(4, dtype=int, device=dev)
+                outf = wp.zeros(4, dtype=float, device=dev)
+                wp.launch(k, 4, [d, o, out, outf], device=dev)
+                return out.numpy(), outf.numpy()
+
+            res = compare(run)
+            np.testing.assert_array_equal(res["metal:0"][0], [9, 21, 29, 43])
+            np.testing.assert_allclose(res["metal:0"][1], [0.5, 0.75, 0.0, 2.0])
+            """
+        )
+        _run_with_metal_enabled(self, snippet, timeout=120)
+
     def test_fixed_array_views_selected_by_branch(self):
         # Newton's multicontact (2026-10) picks the vertex/face polygons out of
         # views of one thread-local buffer in an if/else; Warp merges the array

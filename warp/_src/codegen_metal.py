@@ -18890,6 +18890,35 @@ def _metal_tmp_label() -> str:
 _TILE_GRAD_ZERO_PAT = re.compile(r"^(?P<indent>\s*)adj_(?P<label>\w+)\.grad_zero\(\)\s*;\s*$")
 
 
+def _rename_struct_arg_array_field_args(
+    lines: list[str], fields: dict[str, tuple[str, tuple[str, ...]]]
+) -> list[str]:
+    """Point the remaining ``var_S.f`` array arguments of struct-arg array fields at their synthetic array.
+
+    ``arr_field[i].f`` (a field of an element of an array field of a struct kernel arg) is split by
+    :func:`_normalize_ir_lines` into ``var_mtpN = wp::address(var_S.arr_field, i)`` and
+    ``&(var_mtpN->f)``. The struct-arg fold binds ``S.arr_field`` to the synthetic array input
+    ``var_S__arr_field`` for the accesses it recognises, but leaves this split address untouched,
+    and the MSL emitter then rejects the leftover ``wp::address``. Rewrite every array-argument
+    occurrence (followed by ``,`` or ``)``) of a field path the fold already bound.
+    """
+    subs = []
+    for syn, (root, path) in fields.items():
+        if not path or any(p.startswith("[") for p in path):
+            continue
+        dotted = re.escape("var_" + root + "." + ".".join(path))
+        subs.append((re.compile(dotted + r"(?=\s*[,)])"), "var_" + syn))
+    if not subs:
+        return lines
+    out = []
+    for ln in lines:
+        if "wp::" in ln and "." in ln:
+            for pat, rep in subs:
+                ln = pat.sub(rep, ln)
+        out.append(ln)
+    return out
+
+
 def _normalize_ir_lines(lines: list[str]) -> list[str]:
     """Rewrite Warp >= 1.18 struct-field IR into the shapes the translator matches.
 
@@ -19873,6 +19902,8 @@ def _generate_msl_kernel_uncached(
         extra_array_labels=set(_struct_arg_array_fields),
     )
     forward_lines = _ast_emit(_ast_nodes)
+    if _struct_arg_array_fields:
+        forward_lines = _rename_struct_arg_array_field_args(forward_lines, _struct_arg_array_fields)
 
     # Distributed-tile mode: the IR was rebuilt at the honest block width
     # (see ``_ensure_adj_built``). ``wp.block_dim()`` must lower to that
