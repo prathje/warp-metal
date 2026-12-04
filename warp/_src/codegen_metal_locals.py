@@ -50,7 +50,7 @@ from warp._src.codegen_metal_ast import (
 )
 
 _FIXEDARRAY_CTOR_PAT = re.compile(
-    r"^(?P<indent>\s*)var_(?P<lhs>\w+)\s*=\s*wp::fixedarray_t\s*<\s*(?P<size>\d+)\s*,\s*(?P<elem>.+)>\s*"
+    r"^(?P<indent>\s*)var_(?P<lhs>\w+)\s*=\s*wp::fixedarray_(?P<init>t|zeros|empty)\s*<\s*(?P<size>\d+)\s*,\s*(?P<elem>.+)>\s*"
     r"\((?P<args>[^()]*)\)\s*;\s*$"
 )
 _ARRAY_CTOR_PAT = re.compile(
@@ -480,6 +480,10 @@ def fold_local_arrays(
             arrays[lhs] = _LocalArray(lhs, m.group("elem").strip(), elem_msl, "0", dims)
             if prev is not None and prev.storage != lhs:
                 raise fail(f"thread-local array var_{lhs} is rebound", raw)
+            if m.group("init") == "empty":
+                # ``wp.empty()`` (Warp >= 1.20): storage is left uninitialized.
+                return []
+            # ``wp.zeros()``: ``fixedarray_zeros`` since Warp 1.20, ``fixedarray_t`` before.
             return [zero_fill(m.group("indent"), f"var_{lhs}", elem_msl, size)]
 
         m = _DATA_PTR_PAT.match(raw)
@@ -781,7 +785,7 @@ def fold_local_arrays(
             el = adj_lvalue(arr, args[1 : 1 + nidx], raw)
             op = "+=" if fn == "atomic_add" else "-="
             return [f"{indent}{args[-2]} {op} {el};"]
-        if fn in ("view", "len", "fixedarray_t", "copy", "assign"):
+        if fn in ("view", "len", "fixedarray_t", "fixedarray_zeros", "fixedarray_empty", "copy", "assign"):
             return []
         raise fail(f"reverse mode through wp::{fn} on a thread-local array is not supported on Metal", raw)
 
