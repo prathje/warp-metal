@@ -2222,6 +2222,13 @@ template <typename T> inline void wp_adj_acos(T x, thread T& ax, T r) {
     if (d > T(0)) ax -= (T(1) / d) * r;
 }
 template <typename T> inline void wp_adj_atan(T x, thread T& ax, T r) { ax += r / (x * x + T(1)); }
+// float16 squares over/underflow: form the partials in float32 (Warp >= 1.20, GH-2244/2332).
+inline void wp_adj_atan(half x, thread half& ax, half r) { float w = float(x); ax += half(float(r) / (w * w + 1.0f)); }
+inline void wp_adj_atan2(half y, half x, thread half& ay, thread half& ax, half r) {
+    float wx = float(x), wy = float(y);
+    float d = wx * wx + wy * wy;
+    if (d > 0.0f) { ax -= half((wy / d) * float(r)); ay += half((wx / d) * float(r)); }
+}
 template <typename T> inline void wp_adj_atan2(T y, T x, thread T& ay, thread T& ax, T r) {
     T d = x * x + y * y;
     if (d > T(0)) { ax -= (y / d) * r; ay += (x / d) * r; }
@@ -2316,11 +2323,28 @@ def _adj_vec_helpers(n: int, scalar: str = "float") -> str:
         f"inline void wp_adj_dot({v} a, {v} b, thread {v}& aa, thread {v}& ab, {sc} r) {{\n"
         f"    aa += b * r;\n    ab += a * r;\n}}\n"
         f"inline void wp_adj_length({v} a, {sc} ret, thread {v}& aa, {sc} r) {{\n"
-        f"    if (ret > {zero}) aa += a * (r / ret);\n}}\n"
-        f"inline void wp_adj_length_sq({v} a, thread {v}& aa, {sc} r) {{ aa += a * ({two} * r); }}\n"
-        f"inline void wp_adj_normalize({v} a, {v} ret, thread {v}& aa, {v} r) {{\n"
-        f"    {sc} d = metal::length(a);\n"
-        f"    if (d > {zero}) aa += (r - ret * metal::dot(ret, r)) / d;\n}}\n"
+        + (
+            f"    if (ret > {zero}) aa += a * (r / ret);\n}}\n"
+            if sc != "half"
+            # float16: 1 / ret overflows for tiny lengths although the gradient
+            # fits (Warp >= 1.20 quat.h); form it in float32.
+            else f"    if (ret > {zero}) aa += {v}(float{n}(a) * (1.0f / float(ret)) * float(r));\n}}\n"
+        )
+        + f"inline void wp_adj_length_sq({v} a, thread {v}& aa, {sc} r) {{ aa += a * ({two} * r); }}\n"
+        + (
+            f"inline void wp_adj_normalize({v} a, {v} ret, thread {v}& aa, {v} r) {{\n"
+            f"    {sc} d = metal::length(a);\n"
+            f"    if (d > {zero}) aa += (r - ret * metal::dot(ret, r)) / d;\n}}\n"
+            if sc != "half"
+            # Warp >= 1.20 (GH-2330): float16 recomputes the length and the unit
+            # vector from the input in float32 (the rounded output is not unit length).
+            else f"inline void wp_adj_normalize({v} a, {v} ret, thread {v}& aa, {v} r) {{\n"
+            f"    float{n} w = float{n}(a);\n"
+            f"    float d = metal::precise::sqrt(metal::dot(w, w));\n"
+            f"    if (d > 0.0f) {{ float inv = 1.0f / d; float{n} u = w * inv; float{n} g = float{n}(r);\n"
+            f"        aa += {v}(g * inv - u * metal::dot(u, g) * inv); }}\n}}\n"
+        )
+        + 
         # ``wp.extract(v, i)`` on a vector: scatter the scalar adjoint back
         # into the indexed component. The index itself is non-differentiable.
         f"inline void wp_adj_extract({v} a, int i, thread {v}& aa, thread int& ai, {sc} r) {{\n"
@@ -3369,16 +3393,19 @@ inline float4 wp_normalize(float4 v) {
     return (l > 0.0f) ? (v / l) : float4(0.0f);
 }
 inline half2 wp_normalize(half2 v) {
-    half l = metal::sqrt(metal::dot(v, v));
-    return (l > half(0.0f)) ? (v / l) : half2(0.0f);
+    float2 w = float2(v);
+    float l = metal::precise::sqrt(metal::dot(w, w));
+    return (l > 0.0f) ? half2(w / l) : half2(0.0f);
 }
 inline half3 wp_normalize(half3 v) {
-    half l = metal::sqrt(metal::dot(v, v));
-    return (l > half(0.0f)) ? (v / l) : half3(0.0f);
+    float3 w = float3(v);
+    float l = metal::precise::sqrt(metal::dot(w, w));
+    return (l > 0.0f) ? half3(w / l) : half3(0.0f);
 }
 inline half4 wp_normalize(half4 v) {
-    half l = metal::sqrt(metal::dot(v, v));
-    return (l > half(0.0f)) ? (v / l) : half4(0.0f);
+    float4 w = float4(v);
+    float l = metal::precise::sqrt(metal::dot(w, w));
+    return (l > 0.0f) ? half4(w / l) : half4(0.0f);
 }
 inline float4 wp_quat_normalize(float4 q) {
     float l = metal::precise::sqrt(metal::dot(q, q));
@@ -7818,9 +7845,9 @@ _MISC_MATH_HELPERS: dict[str, str] = {
         "inline float wp_length(float2 v) { return metal::length(v); }\n"
         "inline float wp_length(float3 v) { return metal::length(v); }\n"
         "inline float wp_length(float4 v) { return metal::length(v); }\n"
-        "inline half wp_length(half2 v) { return metal::length(v); }\n"
-        "inline half wp_length(half3 v) { return metal::length(v); }\n"
-        "inline half wp_length(half4 v) { return metal::length(v); }"
+        "inline half wp_length(half2 v) { float2 w = float2(v); return half(metal::precise::sqrt(metal::dot(w, w))); }\n"
+        "inline half wp_length(half3 v) { float3 w = float3(v); return half(metal::precise::sqrt(metal::dot(w, w))); }\n"
+        "inline half wp_length(half4 v) { float4 w = float4(v); return half(metal::precise::sqrt(metal::dot(w, w))); }"
     ),
     "wp_matrix_from_cols": (
         "inline float2x2 wp_matrix_from_cols(float2 c0, float2 c1) { return float2x2(c0, c1); }\n"
