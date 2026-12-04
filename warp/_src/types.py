@@ -4260,7 +4260,9 @@ class array(Array[DType, NDim]):
             # copy data into a new array
             self._init_new(dtype, shape, None, device, pinned)
             runtime = warp._src.context.runtime
-            if arr.flags.c_contiguous and runtime._apic_capture is None:
+            # Metal uploads go through warp.copy(), which orders them with queued GPU work and
+            # rejects them inside a Metal graph capture.
+            if arr.flags.c_contiguous and runtime._apic_capture is None and not device.is_metal:
                 # The new array is contiguous too, so copy the bytes directly rather than
                 # through a temporary source array and the general-purpose copy.
                 if self.capacity:
