@@ -998,6 +998,12 @@ def array_sum(
             return out.numpy()[0]
         return out
 
+    if getattr(values.device, "is_metal", False) and axis is None and requires_copy:
+        # Both Metal paths below read the values densely; compact them first
+        # (before the host path's synchronize, so the copy has landed).
+        values = values.contiguous()
+        requires_copy = False
+
     if _metal_device_op(values.device, scalar_type, values.size * type_size) and scalar_type == wp.float32:
         from warp._src import metal_utils  # noqa: PLC0415
 
@@ -1182,6 +1188,13 @@ def array_inner(
             return 0.0
         out.zero_()
         return out
+
+    if getattr(a.device, "is_metal", False) and axis is None and requires_copy:
+        # Both Metal paths below read a and b densely in the same order;
+        # compact them first (before the host path's synchronize).
+        a = a.contiguous()
+        b = b.contiguous()
+        requires_copy = False
 
     if _metal_device_op(a.device, scalar_type, a.size * type_size) and scalar_type == wp.float32:
         from warp._src import metal_utils  # noqa: PLC0415
