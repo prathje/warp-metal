@@ -941,7 +941,10 @@ class TiledDot:
         self.max_batch_length = max_batch_length
         self.batch_count = 1 if batch_offsets is None else batch_offsets.shape[0] - 1
 
-        if self.device.is_cpu or self.tile_size == 1:
+        # Metal runs explicit lane-dimension launches per lane like the CPU (a wp.tile() of a
+        # lane value holds that lane only), so the segmented block reductions below would sum
+        # one lane per block; batched dots take the per-thread path there as well.
+        if self.device.is_cpu or self.tile_size == 1 or (self.device.is_metal and batch_offsets is not None):
             # CPU blocks hold one thread, so a tiled reduction would only repeat the same
             # sum in every lane, and a tree of one-element tiles never shrinks. One thread
             # per (column, batch) sums its range instead.
