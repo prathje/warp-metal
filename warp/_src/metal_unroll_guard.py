@@ -290,37 +290,6 @@ _OPAQUE_HELPER = (
 _KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "do", "else"}
 
 
-def _big_aggregates(source: str, min_bytes: int) -> tuple[set[str], set[str]]:
-    """Identifiers that name a private aggregate of ``min_bytes`` or more:
-    ``(struct_vars, array_vars)``. Struct variables are locals or parameters
-    (by value or ``thread T&``) of an array-holding struct type; array
-    variables are ``T name[N]...`` locals."""
-    structs = _struct_sizes(source)
-    big_types = {t for t, (size, has_array) in structs.items() if has_array and size >= min_bytes}
-    struct_vars: set[str] = set()
-    if big_types:
-        types = "|".join(sorted(map(re.escape, big_types), key=len, reverse=True))
-        for m in re.finditer(rf"\b(?:{types})\s*&?\s*(?!operator\b)([A-Za-z_]\w*)\s*(?=[;=,)\[])", source):
-            struct_vars.add(m.group(1))
-        # ``auto copy = big;``
-        changed = True
-        while changed:
-            changed = False
-            for m in re.finditer(r"\bauto\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;", source):
-                if m.group(2) in struct_vars and m.group(1) not in struct_vars:
-                    struct_vars.add(m.group(1))
-                    changed = True
-    array_vars: set[str] = set()
-    body = _STRUCT_DEF.sub("", source)
-    for m in _DECL.finditer(body):
-        if not m.group("dims"):
-            continue
-        t = _scalar_type_bytes(m.group("type"), structs)
-        if t is not None and t[0] * _dims_count(m.group("dims")) >= min_bytes:
-            array_vars.add(m.group("name"))
-    return struct_vars, array_vars
-
-
 def _match_bracket(source: str, open_idx: int) -> int:
     """Index of the ``]`` closing the ``[`` at ``open_idx`` (-1 if unbalanced)."""
     depth = 0
@@ -362,13 +331,16 @@ def _rewrite_subscripts(source: str, pattern: re.Pattern[str], type_names: set[s
     return "".join(out)
 
 
-def _function_bodies(source: str) -> list[tuple[int, int]]:
-    """``(open, close)`` brace indices of the top-level function bodies."""
-    bodies: list[tuple[int, int]] = []
+def _function_bodies(source: str) -> list[tuple[int, int, int]]:
+    """``(params_open, body_open, body_close)`` indices (the ``(`` of the
+    parameter list and the braces of the body) of the top-level function
+    definitions in ``source``."""
+    bodies: list[tuple[int, int, int]] = []
     depth = 0
     i = 0
     n = len(source)
     open_at = -1
+    params_at = -1
     line_start = True
     while i < n:
         ch = source[i]
@@ -403,6 +375,7 @@ def _function_bodies(source: str) -> list[tuple[int, int]]:
                 while k >= 0 and source[k].isspace():
                     k -= 1
                 is_func = False
+                j = -1
                 if k >= 0 and source[k] == ")":
                     # identifier before the matching "("
                     d = 0
@@ -421,11 +394,12 @@ def _function_bodies(source: str) -> list[tuple[int, int]]:
                         re.search(r"\boperator\s*[^\w\s(]+\s*$", before)
                     )
                 open_at = i if is_func else -1
+                params_at = j
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0 and open_at >= 0:
-                bodies.append((open_at, i))
+                bodies.append((params_at, open_at, i))
                 open_at = -1
         i += 1
     return bodies
@@ -437,29 +411,67 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
     constant index: the compiler keeps such arrays in addressable private
     memory with run-time addressing, which it compiles correctly, instead of
     splitting them into registers (spill bug) or mixing run-time stores with
-    constant-offset loads (stale-load bug)."""
-    struct_vars, array_vars = _big_aggregates(source, min_bytes)
-    if not struct_vars and not array_vars:
-        return source
-    out = source
-    if struct_vars:
-        names = "|".join(sorted(map(re.escape, struct_vars), key=len, reverse=True))
-        out = _rewrite_subscripts(out, re.compile(rf"(?<![\w.])(?:{names})\s*\.\s*c\b"))
-    if array_vars:
-        names = "|".join(sorted(map(re.escape, array_vars), key=len, reverse=True))
-        # not the declaration ``T name[N]`` (a type name right before)
-        type_names = set(_SCALAR_BYTES) | set(_struct_sizes(out)) | {"thread", "const", "volatile"}
-        type_names |= {f"{b}{n}" for b in ("float", "int", "uint", "half", "short", "ushort", "char", "uchar", "bool") for n in "234"}
-        out = _rewrite_subscripts(out, re.compile(rf"(?<![\w.>])(?:{names})\b(?=\s*\[)"), type_names)
-    # declare the opaque zero at the top of every function that uses it
+    constant-offset loads (stale-load bug).
+
+    Works per top-level function: the aggregates are that function's
+    parameters and locals (arrays, array-holding structs of ``min_bytes`` or
+    more, ``auto`` copies of them), only that body is rewritten, and the
+    body gets its own ``__wp_oz``."""
+    structs = _struct_sizes(source)
+    big_types = {t for t, (size, has_array) in structs.items() if has_array and size >= min_bytes}
+    types_pat = (
+        re.compile(
+            r"\b(?:" + "|".join(sorted(map(re.escape, big_types), key=len, reverse=True)) + r")\s*&?\s*"
+            r"(?!operator\b)([A-Za-z_]\w*)\s*(?=[;=,)\[])"
+        )
+        if big_types
+        else None
+    )
+    type_names = set(_SCALAR_BYTES) | set(structs) | {"thread", "const", "volatile"}
+    type_names |= {f"{b}{n}" for b in ("float", "int", "uint", "half", "short", "ushort", "char", "uchar", "bool") for n in "234"}
     pieces: list[str] = []
     pos = 0
-    for open_at, close_at in _function_bodies(out):
-        if OPAQUE_ZERO in out[open_at:close_at]:
-            pieces.append(out[pos : open_at + 1])
-            pieces.append(f"\n    const int {OPAQUE_ZERO} = __wp_opaque_zero();")
-            pos = open_at + 1
-    pieces.append(out[pos:])
+    changed = False
+    for params_at, open_at, close_at in _function_bodies(source):
+        params = source[params_at:open_at] if params_at >= 0 else ""
+        body = source[open_at + 1 : close_at]
+        struct_vars: set[str] = set()
+        if types_pat is not None:
+            struct_vars = {m.group(1) for m in types_pat.finditer(params + "\n" + body)}
+            grow = True
+            while grow:
+                grow = False
+                for m in re.finditer(r"\bauto\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;", body):
+                    if m.group(2) in struct_vars and m.group(1) not in struct_vars:
+                        struct_vars.add(m.group(1))
+                        grow = True
+        array_vars: set[str] = set()
+        for m in _DECL.finditer(body):
+            if not m.group("dims"):
+                continue
+            t = _scalar_type_bytes(m.group("type"), structs)
+            if t is not None and t[0] * _dims_count(m.group("dims")) >= min_bytes:
+                array_vars.add(m.group("name"))
+        if not struct_vars and not array_vars:
+            continue
+        new_body = body
+        if struct_vars:
+            names = "|".join(sorted(map(re.escape, struct_vars), key=len, reverse=True))
+            new_body = _rewrite_subscripts(new_body, re.compile(rf"(?<![\w.>])(?:{names})\s*\.\s*c\b"))
+        if array_vars:
+            names = "|".join(sorted(map(re.escape, array_vars), key=len, reverse=True))
+            # not the declaration ``T name[N]`` (a type name right before)
+            new_body = _rewrite_subscripts(new_body, re.compile(rf"(?<![\w.>])(?:{names})\b(?=\s*\[)"), type_names)
+        if new_body == body:
+            continue
+        changed = True
+        pieces.append(source[pos : open_at + 1])
+        pieces.append(f"\n    const int {OPAQUE_ZERO} = __wp_opaque_zero();")
+        pieces.append(new_body)
+        pos = close_at
+    if not changed:
+        return source
+    pieces.append(source[pos:])
     out = "".join(pieces)
     marker = "using namespace metal;\n"
     k = out.find(marker)
