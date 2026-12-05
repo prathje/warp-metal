@@ -27171,13 +27171,17 @@ def _get_or_build_metal_kernel(kernel, block_dim: int | None = None):
         if not artifact.input_names and not artifact.output_names:
             mlx_kernel = None
         else:
+            # Same Apple-compiler workaround as ``MetalDispatcher.compile``.
+            from warp._src.metal_unroll_guard import guard_parts  # noqa: PLC0415
+
+            mlx_header, mlx_source = guard_parts(artifact.header, artifact.source, artifact.name)
             mlx_kernel = mx.fast.metal_kernel(
                 name=artifact.name,
                 input_names=artifact.input_names,
                 output_names=artifact.output_names,
-                source=artifact.source,
+                source=mlx_source,
                 atomic_outputs=artifact.atomic_outputs,
-                header=artifact.header,
+                header=mlx_header,
             )
         kernel._metal_artifact = artifact
         kernel._metal_mlx_kernel = mlx_kernel

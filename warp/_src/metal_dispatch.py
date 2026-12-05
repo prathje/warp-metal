@@ -814,7 +814,12 @@ class MetalDispatcher:
                 # ``angle = 0`` corner case to integrate cleanly.
                 opts = Metal.MTLCompileOptions.alloc().init()
                 opts.setFastMathEnabled_(False)
-                lib, err = self._device.newLibraryWithSource_options_error_(source, opts, None)
+                # Apple's compiler miscompiles some kernels with large
+                # private arrays when it unrolls their loops (silent wrong
+                # results); see ``metal_unroll_guard``.
+                from warp._src.metal_unroll_guard import guard  # noqa: PLC0415
+
+                lib, err = self._device.newLibraryWithSource_options_error_(guard(source, entry_point), opts, None)
                 if lib is None:
                     raise MetalDispatchError(f"MSL compilation failed for entry point {entry_point!r}: {err}")
                 self._library_cache[key[0]] = lib

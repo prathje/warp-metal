@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Metal: Apple's compiler miscompiles unrolled loops over large private arrays.
+
+A per-lane tile kernel (``tile_cholesky_inplace`` + ``tile_cholesky_solve`` +
+``tile_reduce`` + negated ``tile_store``) returned all zeros on Metal for about
+half of the sizes ``N`` in 51..94, with no error. The cause is in Apple's
+shader compiler: the same pattern written by hand in plain MSL (two private
+float arrays, a dot product, a store, then a store of the negated array)
+fails at exactly the same sizes. ``warp._src.metal_unroll_guard`` keeps the
+loops of such sources rolled, which compiles them correctly; these tests
+check the Warp kernel and the hand-written MSL against CPU / NumPy.
+"""
+
+import textwrap
+import unittest
+
+from warp.tests.test_metal_launch import _has_mlx, _is_apple_silicon, _run_with_metal_native
+
+
+class TestMetalUnrollGuardRule(unittest.TestCase):
+    """Pure-Python checks of the guard rule (no GPU needed)."""
+
+    def test_rule(self):
+        from warp._src import metal_unroll_guard as g  # noqa: PLC0415
+
+        hit = "struct T { float c[58]; };\nvoid f() {\n    T a;\n    T b;\n    for (int i = 0; i < 58; ++i) a.c[i] = 0;\n}\n"
+        self.assertEqual(g.private_aggregates(hit), (232, 464))
+        self.assertTrue(g.needs_guard(hit))
+        out = g.disable_unrolling(hit)
+        self.assertIn('_Pragma("clang loop unroll(disable)") for (', out)
+        # an existing pragma is not duplicated (clang rejects duplicate loop hints)
+        twice = g.disable_unrolling("#pragma clang loop unroll(disable)\n    for (;;) {}\n")
+        self.assertEqual(twice.count("unroll(disable)"), 1)
+        # small aggregates (vec6 / mat33-sized arrays), address-space-qualified and
+        # many < 32-element arrays stay unrolled
+        small = "void f() {\n" + "".join(f"    float a{i}[31];\n" for i in range(14)) + "}\n"
+        self.assertFalse(g.needs_guard(small))
+        tg = "void f() {\n    threadgroup float a[1024];\n    float b[40];\n}\n"
+        self.assertEqual(g.private_aggregates(tg), (160, 160))
+        self.assertFalse(g.needs_guard(tg))
+        self.assertTrue(g.needs_guard("void f() {\n    float b[40];\n    float c[16][2];\n    float d[8];\n}\n"))
+
+
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalTileCholPrivateArrays(unittest.TestCase):
+    def test_tile_cholesky_solve_reduce_matches_cpu(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.func
+            def sums_fn(x: float, y: float) -> wp.vec2:
+                return wp.vec2(y * y, x * y)
+
+            def make(N):
+                @wp.kernel(module="unique", enable_backward=False)
+                def k(h: wp.array3d[float], g: wp.array2d[float], x: wp.array2d[float], s: wp.array[wp.vec2]):
+                    w = wp.tid()
+                    a = wp.tile_load(h[w], shape=(N, N))
+                    wp.tile_cholesky_inplace(a, fill_mode="upper")
+                    b = wp.tile_load(g[w], shape=N)
+                    out = wp.tile_cholesky_solve(a, b, fill_mode="upper")
+                    s[w] = wp.tile_reduce(wp.add, wp.tile_map(sums_fn, b, out))[0]
+                    wp.tile_store(x[w], wp.tile_map(wp.mul, out, -1.0))
+                return k
+
+            rng = np.random.default_rng(0)
+            # 51, 52, 58, 61, 67, 86, 87 returned zeros before; 48 and 60 did not
+            for N in (48, 51, 52, 58, 60, 61, 67, 86, 87):
+                A = rng.standard_normal((2, N, N)).astype(np.float32)
+                H = np.triu(A @ A.transpose(0, 2, 1) + N * np.eye(N, dtype=np.float32))
+                g = rng.standard_normal((2, N)).astype(np.float32)
+                k = make(N)
+                res = {}
+                for dev in ("cpu", "metal:0"):
+                    x = wp.zeros((2, N), dtype=float, device=dev)
+                    s = wp.zeros(2, dtype=wp.vec2, device=dev)
+                    wp.launch_tiled(k, dim=2, inputs=[wp.array(H, device=dev), wp.array(g, device=dev), x, s],
+                                    block_dim=32, device=dev)
+                    res[dev] = (x.numpy(), s.numpy())
+                assert np.any(res["metal:0"][0]), N
+                np.testing.assert_allclose(res["metal:0"][0], res["cpu"][0], rtol=2e-4, atol=1e-6, err_msg=str(N))
+                np.testing.assert_allclose(res["metal:0"][1], res["cpu"][1], rtol=2e-4, atol=1e-6, err_msg=str(N))
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=600)
+
+    def test_hand_written_msl_private_arrays(self):
+        # The guard sits in MetalDispatcher.compile, so hand-written MSL
+        # (library kernels, mujoco_warp's register kernels) is covered too.
+        snippet = textwrap.dedent(
+            """
+            import ctypes
+            import numpy as np
+            from warp._src.metal_dispatch import get_dispatcher
+
+            SRC = '''#include <metal_stdlib>
+            using namespace metal;
+            [[kernel]] void k(const device float* g [[buffer(0)]], device float* x [[buffer(1)]],
+                              device float* s [[buffer(2)]]) {
+              float b[NN]; float o[NN];
+              for (int i = 0; i < NN; ++i) b[i] = g[i];
+              for (int i = 0; i < NN; ++i) o[i] = b[i];
+              float s0 = 0; for (int i = 0; i < NN; ++i) s0 += o[i] * b[i];
+              s[0] = s0;
+              for (int i = 0; i < NN; ++i) x[i] = -o[i];
+            }'''
+            disp = get_dispatcher()
+            for n in (50, 51, 52, 53, 58, 60, 62, 94):
+                pso = disp.compile(SRC.replace("NN", str(n)), "k")
+                gin = np.arange(1, n + 1, dtype=np.float32)
+                bg, ag = disp.alloc(4 * n)
+                ctypes.memmove(ag, gin.ctypes.data, 4 * n)
+                bx, ax = disp.alloc(4 * n)
+                ctypes.memset(ax, 0, 4 * n)
+                bs, _ = disp.alloc(4)
+                disp.dispatch(pso, [bg, bx, bs], (1, 1, 1), (1, 1, 1))
+                disp.sync()
+                x = np.ctypeslib.as_array((ctypes.c_float * n).from_address(ax)).copy()
+                np.testing.assert_array_equal(x, -gin, err_msg=str(n))
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
