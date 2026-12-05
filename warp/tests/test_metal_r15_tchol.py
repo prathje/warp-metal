@@ -73,6 +73,9 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         self.assertIn("x[0] = a.c[(3) + __wp_oz] + arr[( 5 ) + __wp_oz];", out)
         self.assertIn("float arr[40] = {};", out)
         self.assertEqual(out.count("const int __wp_oz = __wp_opaque_zero();"), 2)
+        # functions with a hand-written #pragma unroll are left as written
+        hand = src.replace("    T a;\n", "    T a;\n#pragma unroll\n    for (int i = 0; i < 4; ++i) x[i] = 0;\n")
+        self.assertNotIn("x[0] = a.c[(3) + __wp_oz]", g.opaque_indices(hand))
         self.assertTrue(g.needs_guard("void f() {\n    float b[40];\n    float c[16][2];\n    float d[8];\n}\n"))
 
 

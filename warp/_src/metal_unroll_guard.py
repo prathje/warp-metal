@@ -46,7 +46,9 @@ wrong by default, 0 of 600 with the transform; the Warp tile sweeps
 (cholesky / solves / matmul / fft, forward and backward, N 2..128) match CPU.
 Warp's own matrix / vector structs (``wp_mat66`` ...) are not counted.
 
-A hand-written source can opt out with a ``warp-metal-unroll-guard: exempt``
+Functions with a hand-written ``#pragma unroll`` are left as written (the
+author keeps those arrays in registers on purpose). A hand-written source can
+also opt out with a ``warp-metal-unroll-guard: exempt``
 comment once its build has been compared with a rolled one (``force``);
 ``WARP_METAL_UNROLL_GUARD_EXEMPT=<entry substrings>`` does the same from the
 environment.
@@ -287,6 +289,7 @@ _OPAQUE_HELPER = (
     "    return z;\n"
     "}\n"
 )
+_HAND_UNROLL = re.compile(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+unroll\b")
 _KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "do", "else"}
 
 
@@ -435,6 +438,13 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
     for params_at, open_at, close_at in _function_bodies(source):
         params = source[params_at:open_at] if params_at >= 0 else ""
         body = source[open_at + 1 : close_at]
+        if _HAND_UNROLL.search(body):
+            # Hand-written ``#pragma unroll`` (Warp's codegen never emits it):
+            # the author keeps these arrays in registers on purpose. Kamino's
+            # fused PADMM kernel rewritten this way ran run-to-run
+            # nondeterministic in dr_legs, while unguarded it is deterministic
+            # and bitwise equal to a fully rolled build (r15_tchol/NOTES.md).
+            continue
         struct_vars: set[str] = set()
         if types_pat is not None:
             struct_vars = {m.group(1) for m in types_pat.finditer(params + "\n" + body)}
