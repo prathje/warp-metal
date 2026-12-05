@@ -210,6 +210,8 @@ _MUTATE_FIRST = {
     "tile_bit_or_inplace",
     "tile_bit_xor_inplace",
     "tile_assign",
+    # ``codegen_metal._fold_tile_transpose_views``: copy(dst, src) writes dst
+    "metal_tile_transpose_copy",
     "assign",
     "tile_scatter_add",
     "tile_scatter_masked",
@@ -264,8 +266,13 @@ class TileExt:
         var_ctypes: dict[str, str],
         view_aliases: dict | None = None,
         const_ints: dict[str, int] | None = None,
+        transpose_views: dict[str, str] | None = None,
     ):
         self.const_ints = const_ints or {}
+        # ``{T: S}`` for ``tile_transpose`` results that ``codegen_metal``
+        # folded into reads / writes of their source: a statement naming
+        # ``T`` reads or writes ``S``, which may itself be a view here.
+        self.tview = dict(transpose_views or {})
         # Threadgroup-resident tiles (label -> (arena offset, rows, cols,
         # scalar)), set by the core translator after planning. Views among
         # them share their parent's slot, so they need no copies.
@@ -300,7 +307,7 @@ class TileExt:
                         self.views[lhs] = _View(parent, "window", args[1:])
                     else:
                         self.views[lhs] = _View(parent, "flat")
-            mutated |= _mutated_labels(raw)
+            mutated |= {self.tview.get(lbl, lbl) for lbl in _mutated_labels(raw)}
         self.mutated = mutated
         # A parent is "volatile" when it (or another view of it) can change
         # after a view of it was taken; views of volatile parents refresh
@@ -657,12 +664,14 @@ class TileExt:
             # First-use order: a set here made the emitted refresh / write-back
             # order (and the MSL text) depend on the process's hash seed.
             referenced = dict.fromkeys(
-                mm.group(1) for mm in self._label_pat.finditer(line) if mm.group(0).startswith("var_")
+                self.tview.get(mm.group(1), mm.group(1))
+                for mm in self._label_pat.finditer(line)
+                if mm.group(0).startswith("var_")
             )
             views_here = [v for v in referenced if v in self.views and v not in self.smem]
             if views_here:
                 pre = " ".join(self._refresh_chain(v) for v in views_here if self._view_chain_volatile(v))
-                written = _mutated_labels(line)
+                written = {self.tview.get(lbl, lbl) for lbl in _mutated_labels(line)}
                 post = " ".join(self._writeback(v) for v in views_here if v in written)
             # Reverse statements accumulate into a view's dual. On CPU/CUDA
             # that dual is a window of the parent's dual; here it is a

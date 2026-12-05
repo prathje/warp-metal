@@ -21214,23 +21214,6 @@ def _generate_msl_kernel_uncached(
     # (matmul_acc, *_solve_inplace) so writes to the view propagate
     # back to the parent tile struct via an explicit copy.
     view_aliases: dict[str, tuple[str, int, int, int, int, str, str, str]] = {}
-    # Lowerings for the tile ops ``codegen_metal_tiles`` owns (scatter,
-    # load_indexed, view/reshape aliasing, tile_stack, tile queries, ...).
-    _tile_ext_ctypes = {str(v.label): v.ctype() for v in adj.variables}
-    for _lbl_i, _ct_i in _inlined_var_ctypes.items():
-        _tile_ext_ctypes.setdefault(str(_lbl_i), _ct_i)
-    tile_ext = _mtiles.TileExt(
-        forward_lines,
-        tile_var_dims,
-        tile_var_vec_n,
-        _tile_ext_ctypes,
-        view_aliases,
-        const_ints={
-            **{str(v.label): v.constant for v in adj.variables if type(getattr(v, "constant", None)) is int},
-            **{str(k): c for k, c in _inlined_const_ints.items() if type(c) is int},
-        },
-    )
-    tile_2d_labels |= tile_ext.rank2_labels()
     # Set of (N, scalar) pairs for which we emitted the cooperative
     # variant of ``tile_cholesky``. Drives kernel-scope threadgroup
     # memory + lane declaration and the launcher's threadgroup-size
@@ -21254,6 +21237,28 @@ def _generate_msl_kernel_uncached(
         )
     # Transposes that stay copies must not diverge from the view semantics.
     _check_tile_transpose_copies(forward_lines, set(transpose_views))
+    # Built after the transpose fold: it renames ``transpose(transpose(S))``
+    # to ``S`` and drops the transpose definitions, so view parents and the
+    # mutated set must come from the folded lines (a view of a folded
+    # transpose otherwise refreshed from a dropped local: zeros).
+    # Lowerings for the tile ops ``codegen_metal_tiles`` owns (scatter,
+    # load_indexed, view/reshape aliasing, tile_stack, tile queries, ...).
+    _tile_ext_ctypes = {str(v.label): v.ctype() for v in adj.variables}
+    for _lbl_i, _ct_i in _inlined_var_ctypes.items():
+        _tile_ext_ctypes.setdefault(str(_lbl_i), _ct_i)
+    tile_ext = _mtiles.TileExt(
+        forward_lines,
+        tile_var_dims,
+        tile_var_vec_n,
+        _tile_ext_ctypes,
+        view_aliases,
+        transpose_views=transpose_views,
+        const_ints={
+            **{str(v.label): v.constant for v in adj.variables if type(getattr(v, "constant", None)) is int},
+            **{str(k): c for k, c in _inlined_const_ints.items() if type(c) is int},
+        },
+    )
+    tile_2d_labels |= tile_ext.rank2_labels()
     # Pre-scan: a kernel goes "cooperative" when any of its
     # ``tile_cholesky`` / ``tile_cholesky_inplace`` calls applies to a
     # square tile in the cooperative range. Determining this *before*

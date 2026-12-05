@@ -227,5 +227,71 @@ class TestMetalTileCholPrivateArrays(unittest.TestCase):
         _run_with_metal_native(self, "import ctypes\n" + snippet, timeout=120)
 
 
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalTransposeOfViews(unittest.TestCase):
+    def test_transpose_of_reshape_views_match_cpu(self):
+        # r15 Newton review: (1) tile_lower_solve_inplace into a tile_transpose
+        # of a tile_reshape view (Kamino ldl_sparse._factor_level) was lost when
+        # the view was refreshed from its parent; (2) a tile_reshape of
+        # transpose(transpose(t)) was refreshed from the dropped transpose local
+        # (zeros); (3) element writes through such a transpose never reached the
+        # reshape's parent.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.kernel(module="unique")
+            def k_solve(v: wp.array3d[float], Lm: wp.array2d[float], dd: wp.array2d[float], o: wp.array3d[float]):
+                i = wp.tid()
+                block = wp.tile_reshape(wp.tile_load(v, shape=(1, 6, 6), offset=(i, 0, 0)), (6, 6))
+                lower = wp.tile_load(Lm, shape=(6, 6))
+                d = wp.tile_load(dd, shape=(1, 6))
+                block += wp.tile_ones(shape=(6, 6), dtype=float)
+                transposed = wp.tile_transpose(block)
+                wp.tile_lower_solve_inplace(lower, transposed)
+                off = wp.tile_map(wp.div, wp.tile_transpose(transposed), wp.tile_broadcast(d, shape=(6, 6)))
+                wp.tile_store(o, wp.tile_reshape(off, (1, 6, 6)), offset=(i, 0, 0))
+
+            @wp.kernel(module="unique")
+            def k_tt(b: wp.array2d[float], o: wp.array3d[float]):
+                i = wp.tid()
+                x = wp.tile_transpose(wp.tile_load(b, shape=(6, 6)))
+                wp.tile_store(o, wp.tile_reshape(wp.tile_transpose(x), (1, 6, 6)), offset=(i, 0, 0))
+
+            @wp.kernel(module="unique")
+            def k_assign(v: wp.array3d[float], o: wp.array3d[float]):
+                i = wp.tid()
+                x = wp.tile_reshape(wp.tile_load(v, shape=(1, 6, 6), offset=(i, 0, 0)), (6, 6))
+                t = wp.tile_transpose(x)
+                t[0, 1] = 100.0
+                t[2, 4] = t[2, 4] * 3.0
+                wp.tile_store(o, wp.tile_reshape(x, (1, 6, 6)), offset=(i, 0, 0))
+
+            rng = np.random.default_rng(0)
+            V = rng.standard_normal((3, 6, 6)).astype(np.float32)
+            L = np.tril(rng.standard_normal((6, 6)).astype(np.float32)) + 4 * np.eye(6, dtype=np.float32)
+            D = (rng.random((1, 6)) + 1).astype(np.float32)
+            B = np.arange(36, dtype=np.float32).reshape(6, 6)
+            cases = [("solve", k_solve, lambda dev: [wp.array(V, device=dev), wp.array(L, device=dev), wp.array(D, device=dev)], (3, 6, 6), 3),
+                     ("tt", k_tt, lambda dev: [wp.array(B, device=dev)], (2, 6, 6), 2),
+                     ("assign", k_assign, lambda dev: [wp.array(V, device=dev)], (3, 6, 6), 3)]
+            for name, k, ins, oshape, n in cases:
+                for bd in (1, 32):
+                    res = {}
+                    for dev in ("cpu", "metal:0"):
+                        o = wp.zeros(oshape, dtype=float, device=dev)
+                        try:
+                            wp.launch_tiled(k, dim=n, inputs=ins(dev) + [o], block_dim=bd, device=dev)
+                            res[dev] = o.numpy()
+                        except Exception as e:
+                            res[dev] = "ERR " + str(e).splitlines()[0][:100]
+                    assert isinstance(res["metal:0"], np.ndarray), (name, bd, res["metal:0"])
+                    np.testing.assert_allclose(res["metal:0"], res["cpu"], rtol=1e-5, atol=1e-5, err_msg=f"{name} bd={bd}")
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
