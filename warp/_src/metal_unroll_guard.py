@@ -292,6 +292,11 @@ _OPAQUE_HELPER = (
     "}\n"
 )
 _HAND_UNROLL = re.compile(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+unroll\b")
+# Floating-point pragmas at the start of a function body (they must open the
+# compound statement; loop pragmas must stay attached to their loop).
+_LEADING_PRAGMAS = re.compile(
+    r"(?:[ \t]*\n)*(?:[ \t]*#[ \t]*pragma[ \t]+(?:clang[ \t]+fp|STDC)\b[^\n]*\n(?:[ \t]*\n)*)+"
+)
 _KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "do", "else"}
 
 
@@ -503,9 +508,14 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         if new_body == body:
             continue
         changed = True
+        # After leading pragma lines: ``#pragma clang fp ...`` must stay at
+        # the start of the compound statement.
+        lead = _LEADING_PRAGMAS.match(new_body)
+        k = lead.end() if lead else 0
         pieces.append(source[pos : open_at + 1])
+        pieces.append(new_body[:k])
         pieces.append(f"\n    const int {OPAQUE_ZERO} = __wp_opaque_zero();")
-        pieces.append(new_body)
+        pieces.append(new_body[k:])
         pos = close_at
     if not changed:
         return source

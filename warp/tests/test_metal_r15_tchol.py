@@ -99,6 +99,17 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         self.assertIn("m[(1) + __wp_oz][0][0]", out)
         self.assertIn("q.d[(2) + __wp_oz]", out)
         self.assertIn("h[(4) + __wp_oz][0][0]", out)
+        # the opaque zero goes after a leading ``#pragma clang fp`` (it must open
+        # the body) but before a leading loop pragma (it must stay on its loop)
+        fp = (
+            "using namespace metal;\nstruct Q { float d[40]; };\n"
+            "inline float f(thread Q& q) {\n    #pragma clang fp contract(off)\n    return q.d[3];\n}\n"
+            "inline void h(device float* x) {\n#pragma clang loop unroll(disable)\n"
+            "    for (int i = 0; i < 4; ++i) x[i] = 0;\n    float b[40];\n    x[0] = b[2];\n}\n"
+        )
+        out = g.opaque_indices(fp)
+        self.assertLess(out.index("#pragma clang fp"), out.index("const int __wp_oz"))
+        self.assertLess(out.rindex("const int __wp_oz"), out.index("#pragma clang loop"))
 
 
 @unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
