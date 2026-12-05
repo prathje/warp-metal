@@ -37,6 +37,18 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         hinted = "#pragma unroll\n    for (;;) {}\n  #pragma unroll 4\n  for (;;) {}\n"
         self.assertEqual(g.disable_unrolling(hinted), hinted)
         self.assertEqual(g.disable_unrolling(hinted, override_hints=True).count("unroll(disable)"), 2)
+        # an exempted hand-written source is left alone unless forced
+        exempt = "// " + g.EXEMPT_MARKER + "\n" + hit
+        import os  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        with mock.patch.dict(os.environ, {"WARP_METAL_UNROLL_GUARD": "auto"}):
+            self.assertEqual(g.guard(exempt, "k"), exempt)
+            self.assertNotEqual(g.guard(hit, "k"), hit)
+        with mock.patch.dict(os.environ, {"WARP_METAL_UNROLL_GUARD": "auto", "WARP_METAL_UNROLL_GUARD_EXEMPT": "k"}):
+            self.assertEqual(g.guard(hit, "k"), hit)
+        with mock.patch.dict(os.environ, {"WARP_METAL_UNROLL_GUARD": "force"}):
+            self.assertNotEqual(g.guard(exempt, "k"), exempt)
         # small aggregates (vec6 / mat33-sized arrays), address-space-qualified and
         # many < 32-element arrays stay unrolled
         small = "void f() {\n" + "".join(f"    float a{i}[31];\n" for i in range(14)) + "}\n"

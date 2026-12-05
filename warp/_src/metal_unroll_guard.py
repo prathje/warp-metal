@@ -44,6 +44,11 @@ Loops that carry their own hint (``#pragma unroll``, ``#pragma clang loop
 ...``) are left alone: hand-written kernels (Kamino's fused PADMM, mujoco_warp's
 register kernels) unroll on purpose, and a second hint is a compile error.
 
+A hand-written source can opt out with a ``warp-metal-unroll-guard: exempt``
+comment once its unrolled build has been compared with the rolled one
+(``force``); ``WARP_METAL_UNROLL_GUARD_EXEMPT=<entry substrings>`` does the
+same from the environment.
+
 ``WARP_METAL_UNROLL_GUARD``: ``auto`` (default) applies the rule above,
 ``all`` guards every source, ``force`` guards every source and replaces
 explicit hints too, ``off`` disables the workaround (``all`` / ``force`` /
@@ -205,10 +210,31 @@ def _log(name: str, source: str, guarded: bool) -> None:
         f.write(f"{name}\t{largest}\t{total}\t{int(guarded)}\n")
 
 
+# A hand-written source whose unrolled build has been checked against a rolled
+# one (``WARP_METAL_UNROLL_GUARD=force``) can opt out with this comment.
+EXEMPT_MARKER = "warp-metal-unroll-guard: exempt"
+
+
+def _selected(name: str, source: str, force: bool) -> bool:
+    """Whether the guard may touch this source: not opted out by
+    :data:`EXEMPT_MARKER` or ``WARP_METAL_UNROLL_GUARD_EXEMPT=a,b`` (entry-point
+    substrings), and, when ``WARP_METAL_UNROLL_GUARD_ONLY=a,b`` is set
+    (diagnostics: bisecting which kernel a change comes from), named there."""
+    if not force:
+        if EXEMPT_MARKER in source:
+            return False
+        exempt = os.environ.get("WARP_METAL_UNROLL_GUARD_EXEMPT")
+        if exempt and any(part and part in name for part in exempt.split(",")):
+            return False
+    only = os.environ.get("WARP_METAL_UNROLL_GUARD_ONLY")
+    return not only or any(part and part in name for part in only.split(","))
+
+
 def guard(source: str, name: str = "") -> str:
     """Return the source to hand to Apple's compiler (see module docstring)."""
     mode = _mode()
     guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(source))
+    guarded = guarded and _selected(name, source, mode == "force")
     _log(name, source, guarded)
     return disable_unrolling(source, mode == "force") if guarded else source
 
@@ -218,6 +244,7 @@ def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
     (the MLX ``metal_kernel`` path); the rule looks at both together."""
     mode = _mode()
     guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(header + "\n" + source))
+    guarded = guarded and _selected(name, header + "\n" + source, mode == "force")
     _log(name, header + "\n" + source, guarded)
     if not guarded:
         return header, source
