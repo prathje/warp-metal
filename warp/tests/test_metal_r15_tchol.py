@@ -125,6 +125,40 @@ class TestMetalTileCholPrivateArrays(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=300)
 
+    def test_oversized_threadgroup_raises(self):
+        # Apple GPUs skip a dispatch whose threadgroup exceeds the pipeline's
+        # maxTotalThreadsPerThreadgroup: no thread runs and the command
+        # buffer still completes without an error. The dispatcher refuses it.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            from warp._src.metal_dispatch import MetalDispatchError, get_dispatcher
+
+            SRC = '''#include <metal_stdlib>
+            using namespace metal;
+            [[kernel, max_total_threads_per_threadgroup(64)]] void k(device float* x [[buffer(0)]],
+                                                                     uint t [[thread_position_in_grid]]) {
+              x[t] = float(t + 1);
+            }'''
+            disp = get_dispatcher()
+            pso = disp.compile(SRC, "k")
+            assert int(pso.maxTotalThreadsPerThreadgroup()) == 64
+            buf, addr = disp.alloc(4 * 256)
+            disp.dispatch(pso, [buf], (256, 1, 1), (64, 1, 1))
+            disp.sync()
+            x = np.ctypeslib.as_array((ctypes.c_float * 256).from_address(addr))
+            np.testing.assert_array_equal(x, np.arange(1, 257, dtype=np.float32))
+            try:
+                disp.dispatch(pso, [buf], (256, 1, 1), (128, 1, 1))
+            except MetalDispatchError as e:
+                assert "allows at most 64" in str(e), e
+            else:
+                raise AssertionError("expected MetalDispatchError")
+            disp.sync()
+            """
+        )
+        _run_with_metal_native(self, "import ctypes\n" + snippet, timeout=120)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

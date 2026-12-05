@@ -749,6 +749,8 @@ class MetalDispatcher:
         self._icb_ok: dict[str, bool] = {}
         # entry_point -> [count, total_ns, total_grid]
         self._dispatch_stats: dict[str, list] = {}
+        # PSO id -> (PSO, maxTotalThreadsPerThreadgroup), see ``_check_threadgroup``.
+        self._pso_max_tpt: dict[int, tuple[Any, int]] = {}
         # Allocation guard / canary settings — read once here rather than
         # per ``alloc()`` call (os.environ lookups on the hot allocation
         # path are measurable at mujoco_warp's allocation counts). See
@@ -1424,6 +1426,27 @@ class MetalDispatcher:
                 )
         return offenders
 
+    def _check_threadgroup(self, pso, threadgroup) -> None:
+        """Raise when ``threadgroup`` exceeds the pipeline's thread limit.
+
+        A dispatch whose threadgroup is larger than the pipeline's
+        ``maxTotalThreadsPerThreadgroup`` (below 1024 for kernels with many
+        registers or a ``max_total_threads_per_threadgroup`` attribute) does
+        nothing on Apple GPUs: no thread runs, the command buffer completes
+        without an error and the outputs keep their old contents.
+        """
+        hit = self._pso_max_tpt.get(id(pso))
+        if hit is None or hit[0] is not pso:
+            hit = (pso, int(pso.maxTotalThreadsPerThreadgroup()))
+            self._pso_max_tpt[id(pso)] = hit
+        n = int(threadgroup[0]) * int(threadgroup[1]) * int(threadgroup[2])
+        if n > hit[1]:
+            name = self._pso_name.get(id(pso), "<unknown>")
+            raise MetalDispatchError(
+                f"Kernel {name!r}: threadgroup {tuple(int(v) for v in threadgroup)} has {n} threads, but the "
+                f"compiled pipeline allows at most {hit[1]}; Metal would skip the dispatch without an error."
+            )
+
     def dispatch(
         self,
         pso,
@@ -1482,6 +1505,7 @@ class MetalDispatcher:
         and replay via :meth:`replay`.
         """
         Metal = self._Metal
+        self._check_threadgroup(pso, threadgroup)
         if self._profile_dispatch:
             import time as _time  # noqa: PLC0415
 
