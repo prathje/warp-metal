@@ -84,6 +84,8 @@ _HINT_BEFORE = re.compile(
 _HINT_LINE = re.compile(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+(?:unroll|nounroll|clang[ \t]+loop)\b[^\n]*\n")
 
 _STRUCT_DEF = re.compile(r"\bstruct\s+(\w+)\s*\{([^{}]*)\}\s*;")
+# The name of an array member ``T name[N]...;`` inside a struct body.
+_ARRAY_MEMBER = re.compile(r"\w+\s+(\w+)\s*\[\s*\d+\s*\]")
 _MEMBER = re.compile(r"(\w+)\s+\w+\s*((?:\[\s*\d+\s*\]\s*)*);")
 # A local declaration: ``T name;``, ``T name = ...;``, ``T name[N]...;`` at the
 # start of a line or after another statement / brace on the same line.
@@ -307,10 +309,18 @@ def _match_bracket(source: str, open_idx: int) -> int:
     return -1
 
 
-def _rewrite_subscripts(source: str, pattern: re.Pattern[str], type_names: set[str] | None = None) -> str:
+def _rewrite_subscripts(
+    source: str,
+    pattern: re.Pattern[str],
+    type_names: set[str] | None = None,
+    decl_starts: set[int] | None = None,
+) -> str:
     """Replace ``<match>[expr]`` by ``<match>[(expr) + __wp_oz]``; ``pattern``
-    must end right before the ``[`` (whitespace allowed). With ``type_names``,
-    a match preceded by one of those words is a declaration and is skipped."""
+    must end right before the ``[`` (whitespace allowed). A match starting at
+    one of ``decl_starts`` (the names of declarations ``T name[N]``) or, with
+    ``type_names``, preceded by one of those words is a declaration and is
+    skipped. Subscripts nested inside ``expr`` (``b[a[3]]``) are rewritten as
+    well."""
     out: list[str] = []
     pos = 0
     for m in pattern.finditer(source):
@@ -319,6 +329,8 @@ def _rewrite_subscripts(source: str, pattern: re.Pattern[str], type_names: set[s
             start += 1
         if m.start() < pos or start >= len(source) or source[start] != "[":
             continue
+        if decl_starts is not None and m.start() in decl_starts:
+            continue
         if type_names is not None:
             prev = re.search(r"([A-Za-z_]\w*)\s*&?\s*$", source[max(0, m.start() - 80) : m.start()])
             if prev and prev.group(1) in type_names:
@@ -326,7 +338,7 @@ def _rewrite_subscripts(source: str, pattern: re.Pattern[str], type_names: set[s
         end = _match_bracket(source, start)
         if end < 0:
             continue
-        inner = source[start + 1 : end]
+        inner = _rewrite_subscripts(source[start + 1 : end], pattern, type_names)
         out.append(source[pos:start])
         out.append(f"[({inner}) + {OPAQUE_ZERO}]")
         pos = end + 1
@@ -430,8 +442,20 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         if big_types
         else None
     )
+    # Array members of those structs: Warp's tiles / vectors use ``c``,
+    # hand-written structs may name them anything.
+    member_names = {"c"}
+    for m in _STRUCT_DEF.finditer(source):
+        if m.group(1) in big_types:
+            member_names |= set(_ARRAY_MEMBER.findall(m.group(2)))
+    members = "|".join(sorted(map(re.escape, member_names), key=len, reverse=True))
     type_names = set(_SCALAR_BYTES) | set(structs) | {"thread", "const", "volatile"}
-    type_names |= {f"{b}{n}" for b in ("float", "int", "uint", "half", "short", "ushort", "char", "uchar", "bool") for n in "234"}
+    type_names |= {
+        f"{b}{n}{m}"
+        for b in ("float", "int", "uint", "half", "short", "ushort", "char", "uchar", "bool")
+        for n in "234"
+        for m in ("", "x2", "x3", "x4")
+    }
     pieces: list[str] = []
     pos = 0
     changed = False
@@ -467,11 +491,15 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         new_body = body
         if struct_vars:
             names = "|".join(sorted(map(re.escape, struct_vars), key=len, reverse=True))
-            new_body = _rewrite_subscripts(new_body, re.compile(rf"(?<![\w.>])(?:{names})\s*\.\s*c\b"))
+            new_body = _rewrite_subscripts(new_body, re.compile(rf"(?<![\w.>])(?:{names})\s*\.\s*(?:{members})\b"))
         if array_vars:
             names = "|".join(sorted(map(re.escape, array_vars), key=len, reverse=True))
-            # not the declaration ``T name[N]`` (a type name right before)
-            new_body = _rewrite_subscripts(new_body, re.compile(rf"(?<![\w.>])(?:{names})\b(?=\s*\[)"), type_names)
+            # not the declaration ``T name[N]`` (its name position, or a type
+            # name right before)
+            decl_starts = {m.start("name") for m in _DECL.finditer(new_body) if m.group("dims")}
+            new_body = _rewrite_subscripts(
+                new_body, re.compile(rf"(?<![\w.>])(?:{names})\b(?=\s*\[)"), type_names, decl_starts
+            )
         if new_body == body:
             continue
         changed = True

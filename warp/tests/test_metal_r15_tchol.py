@@ -8,8 +8,8 @@ A per-lane tile kernel (``tile_cholesky_inplace`` + ``tile_cholesky_solve`` +
 half of the sizes ``N`` in 51..94, with no error. The cause is in Apple's
 shader compiler: the same pattern written by hand in plain MSL (two private
 float arrays, a dot product, a store, then a store of the negated array)
-fails at exactly the same sizes. ``warp._src.metal_unroll_guard`` keeps the
-loops of such sources rolled, which compiles them correctly; these tests
+fails at exactly the same sizes. ``warp._src.metal_unroll_guard`` indexes such
+arrays through an opaque zero, which compiles them correctly; these tests
 check the Warp kernel and the hand-written MSL against CPU / NumPy.
 """
 
@@ -77,6 +77,28 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         hand = src.replace("    T a;\n", "    T a;\n#pragma unroll\n    for (int i = 0; i < 4; ++i) x[i] = 0;\n")
         self.assertNotIn("x[0] = a.c[(3) + __wp_oz]", g.opaque_indices(hand))
         self.assertTrue(g.needs_guard("void f() {\n    float b[40];\n    float c[16][2];\n    float d[8];\n}\n"))
+
+    def test_rewrite_declarations_nesting_members(self):
+        # Review r15-tchol: arrays of native matrix types got their declaration
+        # size rewritten (``float3x3 b[(8) + __wp_oz]``: MSL compile error),
+        # subscripts nested in a rewritten subscript (``b[a[3]]``) kept their
+        # constant index, and only struct members named ``c`` were covered.
+        from warp._src import metal_unroll_guard as g  # noqa: PLC0415
+
+        src = (
+            "using namespace metal;\nstruct Q { float d[40]; int n; };\n"
+            "[[kernel]] void k(device float* x [[buffer(0)]]) {\n"
+            "    float3x3 m[8] = {};\n    half2x2 h[32];\n    int a[40];\n    float b[40];\n    Q q;\n"
+            "    x[0] = b[a[3]] + m[1][0][0] + q.d[2] + float(h[4][0][0]);\n}\n"
+        )
+        out = g.opaque_indices(src)
+        self.assertIn("float3x3 m[8] = {};", out)
+        self.assertIn("half2x2 h[32];", out)
+        self.assertIn("int a[40];", out)
+        self.assertIn("b[(a[(3) + __wp_oz]) + __wp_oz]", out)
+        self.assertIn("m[(1) + __wp_oz][0][0]", out)
+        self.assertIn("q.d[(2) + __wp_oz]", out)
+        self.assertIn("h[(4) + __wp_oz][0][0]", out)
 
 
 @unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
@@ -191,6 +213,63 @@ class TestMetalTileCholPrivateArrays(unittest.TestCase):
                               device=dev)
                     res[dev] = x.numpy()
                 np.testing.assert_array_equal(res["metal:0"], res["cpu"], err_msg=str(N))
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_review_guard_coverage_matches_cpu(self):
+        # Review r15-tchol: a Warp local array of mat33 (float3x3 in MSL) did
+        # not compile with the guard; hand-written MSL with a nested constant
+        # subscript (``b[a[3]]``) or an array member not named ``c`` stayed
+        # miscompiled (constant-index read after a run-time loop returned 0).
+        snippet = textwrap.dedent(
+            """
+            import ctypes
+            import numpy as np
+            from warp._src.metal_dispatch import get_dispatcher
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def k(g: wp.array[float], n: int, out: wp.array[float]):
+                b = wp.zeros(shape=8, dtype=wp.mat33)
+                for i in range(n):
+                    b[i] = wp.mat33(g[i], -g[i], 2.0 * g[i], 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+                t = float(0.0)
+                for i in range(n):
+                    t += b[i][0, 0]
+                out[0] = t
+                out[1] = b[3][0, 1]
+                out[2] = b[7][0, 2]
+
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                out = wp.zeros(3, dtype=float, device=dev)
+                wp.launch(k, dim=1, inputs=[wp.array(np.arange(1, 9, dtype=np.float32), device=dev), 8, out],
+                          device=dev)
+                res[dev] = out.numpy()
+            np.testing.assert_array_equal(res["metal:0"], res["cpu"])
+
+            SRC = '''#include <metal_stdlib>
+            using namespace metal;
+            struct Q { float d[NN]; };
+            [[kernel]] void k(const device float* g [[buffer(0)]], device float* x [[buffer(1)]]) {
+              int n = int(g[0]) + NN - 1;
+              int a[NN]; float b[NN]; Q q;
+              for (int i = 0; i < n; ++i) { a[i] = n - 1 - i; b[i] = g[i]; q.d[i] = -g[i]; }
+              float t = 0; for (int i = 0; i < n; ++i) t += b[a[i]] + q.d[i];
+              x[0] = b[a[3]]; x[1] = q.d[3]; x[2] = t;
+            }'''
+            disp = get_dispatcher()
+            for nn in (33, 40, 64):
+                pso = disp.compile(SRC.replace("NN", str(nn)), "k")
+                gin = np.arange(1, nn + 1, dtype=np.float32)
+                bg, ag = disp.alloc(4 * nn)
+                ctypes.memmove(ag, gin.ctypes.data, 4 * nn)
+                bx, ax = disp.alloc(12)
+                ctypes.memset(ax, 0, 12)
+                disp.dispatch(pso, [bg, bx], (1, 1, 1), (1, 1, 1))
+                disp.sync()
+                x = np.ctypeslib.as_array((ctypes.c_float * 3).from_address(ax)).copy()
+                np.testing.assert_array_equal(x, [gin[nn - 4], -gin[3], 0.0], err_msg=str(nn))
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
