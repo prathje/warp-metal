@@ -40,9 +40,14 @@ memory instead of being split into registers, which is slower, so the
 threshold keeps small-matrix kernels (``wp_mat33``/``mat44``/``vec6``...)
 unchanged.
 
+Loops that carry their own hint (``#pragma unroll``, ``#pragma clang loop
+...``) are left alone: hand-written kernels (Kamino's fused PADMM, mujoco_warp's
+register kernels) unroll on purpose, and a second hint is a compile error.
+
 ``WARP_METAL_UNROLL_GUARD``: ``auto`` (default) applies the rule above,
-``all`` guards every source, ``off`` disables the workaround (diagnostics
-only).
+``all`` guards every source, ``force`` guards every source and replaces
+explicit hints too, ``off`` disables the workaround (``all`` / ``force`` /
+``off`` are for diagnostics).
 """
 
 from __future__ import annotations
@@ -58,8 +63,15 @@ GUARD_MIN_AGGREGATE_BYTES = 128
 GUARD_MIN_TOTAL_BYTES = 256
 
 _PRAGMA = '_Pragma("clang loop unroll(disable)") '
-_EXISTING_PRAGMA = re.compile(r"(?m)^[ \t]*#pragma clang loop unroll\(disable\)[ \t]*\n")
 _FOR = re.compile(r"\bfor\s*\(")
+# A loop hint right before a ``for``: ``#pragma unroll [N]``, ``#pragma clang
+# loop ...`` on the preceding line or a ``_Pragma("...")`` operator.
+_HINT_BEFORE = re.compile(
+    r"(?:^[ \t]*#[ \t]*pragma[ \t]+(?:unroll|nounroll|clang[ \t]+loop)\b[^\n]*\n[ \t]*"
+    r"|_Pragma\(\s*\"[^\"]*\"\s*\)\s*)\Z",
+    re.MULTILINE,
+)
+_HINT_LINE = re.compile(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+(?:unroll|nounroll|clang[ \t]+loop)\b[^\n]*\n")
 
 _STRUCT_DEF = re.compile(r"\bstruct\s+(\w+)\s*\{([^{}]*)\}\s*;")
 _MEMBER = re.compile(r"(\w+)\s+\w+\s*((?:\[\s*\d+\s*\]\s*)*);")
@@ -99,8 +111,8 @@ _NATIVE_VEC = re.compile(r"(float|int|uint|half|short|ushort|char|uchar|bool|lon
 
 def _mode() -> str:
     mode = os.environ.get("WARP_METAL_UNROLL_GUARD", "auto").strip().lower() or "auto"
-    if mode not in ("auto", "all", "off"):
-        raise ValueError(f"WARP_METAL_UNROLL_GUARD={mode!r}: expected 'auto', 'all' or 'off'")
+    if mode not in ("auto", "all", "force", "off"):
+        raise ValueError(f"WARP_METAL_UNROLL_GUARD={mode!r}: expected 'auto', 'all', 'force' or 'off'")
     return mode
 
 
@@ -166,9 +178,21 @@ def needs_guard(source: str) -> bool:
     return largest >= GUARD_MIN_AGGREGATE_BYTES and total >= GUARD_MIN_TOTAL_BYTES
 
 
-def disable_unrolling(source: str) -> str:
-    """Put ``unroll(disable)`` on every ``for`` loop of ``source``."""
-    return _FOR.sub(lambda m: _PRAGMA + m.group(0), _EXISTING_PRAGMA.sub("", source))
+def disable_unrolling(source: str, override_hints: bool = False) -> str:
+    """Put ``unroll(disable)`` on every ``for`` loop of ``source`` that has no
+    loop hint of its own. A hand-written ``#pragma unroll`` is the author's
+    choice and is kept (adding a second hint is a compile error);
+    ``override_hints`` (``WARP_METAL_UNROLL_GUARD=force``, diagnostics)
+    replaces those hints as well."""
+    if override_hints:
+        source = _HINT_LINE.sub("", source)
+
+    def repl(m: re.Match[str]) -> str:
+        if _HINT_BEFORE.search(source[max(0, m.start() - 512) : m.start()]):
+            return m.group(0)
+        return _PRAGMA + m.group(0)
+
+    return _FOR.sub(repl, source)
 
 
 def _log(name: str, source: str, guarded: bool) -> None:
@@ -184,17 +208,17 @@ def _log(name: str, source: str, guarded: bool) -> None:
 def guard(source: str, name: str = "") -> str:
     """Return the source to hand to Apple's compiler (see module docstring)."""
     mode = _mode()
-    guarded = mode == "all" or (mode == "auto" and needs_guard(source))
+    guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(source))
     _log(name, source, guarded)
-    return disable_unrolling(source) if guarded else source
+    return disable_unrolling(source, mode == "force") if guarded else source
 
 
 def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
     """:func:`guard` for a kernel given as separate helper header and body
     (the MLX ``metal_kernel`` path); the rule looks at both together."""
     mode = _mode()
-    guarded = mode == "all" or (mode == "auto" and needs_guard(header + "\n" + source))
+    guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(header + "\n" + source))
     _log(name, header + "\n" + source, guarded)
     if not guarded:
         return header, source
-    return disable_unrolling(header), disable_unrolling(source)
+    return disable_unrolling(header, mode == "force"), disable_unrolling(source, mode == "force")

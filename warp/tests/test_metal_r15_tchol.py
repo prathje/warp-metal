@@ -33,6 +33,10 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         # an existing pragma is not duplicated (clang rejects duplicate loop hints)
         twice = g.disable_unrolling("#pragma clang loop unroll(disable)\n    for (;;) {}\n")
         self.assertEqual(twice.count("unroll(disable)"), 1)
+        # hand-written hints (Kamino's fused PADMM kernel) are kept as they are
+        hinted = "#pragma unroll\n    for (;;) {}\n  #pragma unroll 4\n  for (;;) {}\n"
+        self.assertEqual(g.disable_unrolling(hinted), hinted)
+        self.assertEqual(g.disable_unrolling(hinted, override_hints=True).count("unroll(disable)"), 2)
         # small aggregates (vec6 / mat33-sized arrays), address-space-qualified and
         # many < 32-element arrays stay unrolled
         small = "void f() {\n" + "".join(f"    float a{i}[31];\n" for i in range(14)) + "}\n"
