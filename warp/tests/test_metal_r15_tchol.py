@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Metal: Apple's compiler miscompiles unrolled loops over large private arrays.
+"""Metal: Apple's compiler miscompiles large private arrays.
 
 A per-lane tile kernel (``tile_cholesky_inplace`` + ``tile_cholesky_solve`` +
 ``tile_reduce`` + negated ``tile_store``) returned all zeros on Metal for about
@@ -154,6 +154,40 @@ class TestMetalTileCholPrivateArrays(unittest.TestCase):
                 disp.sync()
                 x = np.ctypeslib.as_array((ctypes.c_float * n).from_address(ax)).copy()
                 np.testing.assert_array_equal(x, -gin, err_msg=str(n))
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_local_array_constant_index_after_loops(self):
+        # A local array of 33+ floats written and read in run-time loops, then
+        # read at a constant index: Apple's compiler returned 0 for the read.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            def make(N):
+                @wp.kernel(module="unique", enable_backward=False)
+                def k(g: wp.array[float], x: wp.array[float]):
+                    n = int(g[N - 1])
+                    b = wp.zeros(shape=(N,), dtype=float)
+                    for i in range(n):
+                        b[i] = g[i]
+                    t = float(0.0)
+                    for i in range(n):
+                        t += b[i]
+                    x[0] = b[3]
+                    x[1] = t
+                return k
+
+            for N in (8, 32, 33, 40, 64, 97):
+                k = make(N)
+                res = {}
+                for dev in ("cpu", "metal:0"):
+                    x = wp.zeros(2, dtype=float, device=dev)
+                    wp.launch(k, dim=1, inputs=[wp.array(np.arange(1, N + 1, dtype=np.float32), device=dev), x],
+                              device=dev)
+                    res[dev] = x.numpy()
+                np.testing.assert_array_equal(res["metal:0"], res["cpu"], err_msg=str(N))
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
