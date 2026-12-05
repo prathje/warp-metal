@@ -1,58 +1,63 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Work around an Apple Metal shader compiler miscompile of private arrays (Metal only).
+"""Work around Apple Metal shader compiler miscompiles of private arrays (Metal only).
 
 Apple's compiler (seen on macOS 26.6.1 / M3 Max, every MSL language version,
 optimization level, fast-math setting and ``maxTotalThreadsPerThreadgroup``)
-silently miscompiles kernels that keep several private (thread address space)
-arrays live across a store when it fully unrolls the loops over them. This
-reduced kernel writes zeros to ``x`` for ``N`` in 51-53, 57-59, 61, 62,
-67-69, 71, 73, 74, 76, 79, 82, 83, 86, 87, 89, 92-94 and is right for every
-other ``N`` (``metal-port/r15_tchol/probes/min_apple.py``)::
+silently miscompiles kernels with private (thread address space) arrays of 32
+or more scalars. No error is reported and the command buffer completes
+normally. Two shapes, both reproduced in plain MSL without Warp
+(``metal-port/r15_tchol/probes``):
 
-    float b[N], o[N];
-    for (i) b[i] = g[i];
-    for (i) o[i] = b[i];
-    float s0 = 0; for (i) s0 += o[i] * b[i];
-    s[0] = s0;
-    for (i) x[i] = -o[i];
+1. Arrays split into registers (loops fully unrolled) that spill. This kernel
+   writes zeros to ``x`` for ``N`` in 51-53, 57-59, 61, 62, 67-69, 71, 73, 74,
+   76, 79, 82, 83, 86, 87, 89, 92-94 (``min_apple.py``)::
 
-No error is reported and the command buffer completes normally. Warp's
-per-lane tile model is exactly this shape (``(N, 1)`` tiles are ``float
-c[N]`` structs, ``tile_reduce`` + store + ``tile_map``), which is how a
-``tile_cholesky_solve`` kernel returned zeros for ~half of ``N`` in 49..94.
+       float b[N], o[N];
+       for (i) b[i] = g[i];
+       for (i) o[i] = b[i];
+       float s0 = 0; for (i) s0 += o[i] * b[i];
+       s[0] = s0;
+       for (i) x[i] = -o[i];
 
-What the experiments (``r15_tchol/probes``) show:
+   Warp's per-lane tile model is exactly this shape (``(N, 1)`` tiles are
+   ``float c[N]`` structs, ``tile_reduce`` + store + ``tile_map``): a
+   ``tile_cholesky_solve`` kernel returned zeros for ~half of ``N`` in 49..94.
+   It needs an array of 32+ scalars and roughly 100+ live array scalars.
 
-- It needs at least one private aggregate of 32 or more scalars (K arrays of
-  31 floats never failed, up to K = 14); arrays of 32+ fail from about 100
-  live scalars in total (three arrays of 33, two of 51, one of 35 next to six
-  of 16). Live scalars and native vectors alone did not trigger it.
-- Keeping the loops rolled (``#pragma clang loop unroll(disable)``, or a
-  partial ``unroll_count``) makes every case right: 0 of 450 random kernels
-  failed versus 25% with the compiler's default unrolling, and the Warp
-  tile Cholesky kernel is right for every ``N`` in 2..100.
+2. Arrays kept in addressable memory (loops not fully unrolled, or run-time
+   trip counts) read at a constant index after a loop has read them: the load
+   returns 0 for every array of 33 floats or more (``stack_const.py``)::
 
-So for sources that hold such aggregates :func:`guard` disables unrolling of
-every ``for`` loop. Without unrolling the arrays stay addressable private
-memory instead of being split into registers, which is slower, so the
-threshold keeps small-matrix kernels (``wp_mat33``/``mat44``/``vec6``...)
-unchanged.
+       float b[N]; for (i < n) b[i] = g[i];
+       float t = 0; for (i < n) t += b[i];
+       x[0] = b[3];   // 0
 
-Loops that carry their own hint (``#pragma unroll``, ``#pragma clang loop
-...``) are left alone: hand-written kernels (Kamino's fused PADMM, mujoco_warp's
-register kernels) unroll on purpose, and a second hint is a compile error.
+   A Warp kernel with ``wp.zeros(shape=33)`` local array hits it, and so did
+   ``tile_extract`` from a 30x30 tile once its loops were kept rolled.
+
+Both go away when no access to the array has a compile-time constant index.
+For sources holding such an array :func:`guard` therefore indexes every
+subscript of every private array / array-holding struct of 128 bytes or more
+through an opaque zero (``x.c[(i) + __wp_oz]``, ``__wp_oz`` loaded once per
+function from a ``volatile`` local). Random kernels of both shapes: 25-30%
+wrong by default, 0 of 600 with the transform; the Warp tile sweeps
+(cholesky / solves / matmul / fft, forward and backward, N 2..128) match CPU.
+Warp's own matrix / vector structs (``wp_mat66`` ...) are not counted.
 
 A hand-written source can opt out with a ``warp-metal-unroll-guard: exempt``
-comment once its unrolled build has been compared with the rolled one
-(``force``); ``WARP_METAL_UNROLL_GUARD_EXEMPT=<entry substrings>`` does the
-same from the environment.
+comment once its build has been compared with a rolled one (``force``);
+``WARP_METAL_UNROLL_GUARD_EXEMPT=<entry substrings>`` does the same from the
+environment.
 
 ``WARP_METAL_UNROLL_GUARD``: ``auto`` (default) applies the rule above,
-``all`` guards every source, ``force`` guards every source and replaces
-explicit hints too, ``off`` disables the workaround (``all`` / ``force`` /
-``off`` are for diagnostics).
+``all`` guards every source, ``force`` instead disables unrolling of every
+loop of every source (explicit hints replaced), ``off`` disables the
+workaround (``all`` / ``force`` / ``off`` are for diagnostics).
+``WARP_METAL_UNROLL_GUARD_LOG=<file>`` appends one census line per compiled
+source, ``WARP_METAL_UNROLL_GUARD_ONLY=<entry substrings>`` restricts the
+guard to those kernels (bisecting).
 """
 
 from __future__ import annotations
@@ -60,12 +65,10 @@ from __future__ import annotations
 import os
 import re
 
-# A private aggregate of at least this many bytes (32 floats) can trigger the
-# miscompile ...
+# A private array / tile of at least this many bytes (32 floats) can be
+# miscompiled: arrays of 33+ floats in addressable memory (stale constant-offset
+# loads), arrays of 32+ floats split into registers once ~100 scalars are live.
 GUARD_MIN_AGGREGATE_BYTES = 128
-# ... once the private aggregates of the source add up to this many bytes.
-# The smallest failing total seen is 99 floats (396 B); this leaves margin.
-GUARD_MIN_TOTAL_BYTES = 256
 
 _PRAGMA = '_Pragma("clang loop unroll(disable)") '
 _FOR = re.compile(r"\bfor\s*\(")
@@ -139,9 +142,17 @@ def _dims_count(dims: str) -> int:
     return n
 
 
+# Warp's matrix / vector structs (``wp_mat66_float`` ...) are left out of the
+# rule: their helpers are straight-line or fully unrolled code, Kamino keeps
+# several ``wp_mat66`` live in its hot kernels, and none of the experiments
+# (r15_tchol/NOTES.md) failed with them.
+_SMALL_MATH_STRUCT = re.compile(r"wp_(?:mat\d+(?:x\d+)?|vec\d+|quat|spatial|transform)\w*$")
+
+
 def _struct_sizes(source: str) -> dict[str, tuple[int, bool]]:
     """Byte size of every ``struct`` defined in ``source`` and whether it
-    holds an array member (an aggregate the compiler splits like an array)."""
+    holds an array member (an aggregate the compiler splits like an array;
+    Warp's matrix / vector structs never count as one)."""
     structs: dict[str, tuple[int, bool]] = {}
     for m in _STRUCT_DEF.finditer(source):
         total, has_array = 0, False
@@ -152,7 +163,7 @@ def _struct_sizes(source: str) -> dict[str, tuple[int, bool]]:
             count = _dims_count(mm.group(2)) if mm.group(2) else 1
             total += t[0] * count
             has_array = has_array or bool(mm.group(2)) or t[1]
-        structs[m.group(1)] = (total, has_array)
+        structs[m.group(1)] = (total, has_array and not _SMALL_MATH_STRUCT.match(m.group(1)))
     return structs
 
 
@@ -179,8 +190,8 @@ def private_aggregates(source: str) -> tuple[int, int]:
 
 
 def needs_guard(source: str) -> bool:
-    largest, total = private_aggregates(source)
-    return largest >= GUARD_MIN_AGGREGATE_BYTES and total >= GUARD_MIN_TOTAL_BYTES
+    largest, _total = private_aggregates(source)
+    return largest >= GUARD_MIN_AGGREGATE_BYTES
 
 
 def disable_unrolling(source: str, override_hints: bool = False) -> str:
@@ -230,13 +241,19 @@ def _selected(name: str, source: str, force: bool) -> bool:
     return not only or any(part and part in name for part in only.split(","))
 
 
+def _apply(source: str, mode: str) -> str:
+    if mode == "force":
+        return disable_unrolling(source, override_hints=True)
+    return opaque_indices(source)
+
+
 def guard(source: str, name: str = "") -> str:
     """Return the source to hand to Apple's compiler (see module docstring)."""
     mode = _mode()
     guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(source))
     guarded = guarded and _selected(name, source, mode == "force")
     _log(name, source, guarded)
-    return disable_unrolling(source, mode == "force") if guarded else source
+    return _apply(source, mode) if guarded else source
 
 
 def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
@@ -248,4 +265,204 @@ def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
     _log(name, header + "\n" + source, guarded)
     if not guarded:
         return header, source
-    return disable_unrolling(header, mode == "force"), disable_unrolling(source, mode == "force")
+    if mode == "force":
+        return disable_unrolling(header, True), disable_unrolling(source, True)
+    # MLX wraps the body into its own kernel function: transform both parts
+    # as one text, then split them again.
+    sep = "\n//__WP_MLX_BODY__\n"
+    both = opaque_indices(header + sep + "void __wp_mlx_body() {\n" + source + "\n}\n")
+    h, _, b = both.partition(sep)
+    b = b[b.index("{\n") + 2 : b.rstrip().rindex("}")]
+    return h, b
+
+
+# ---------------------------------------------------------------------------
+# Opaque indexing
+# ---------------------------------------------------------------------------
+
+OPAQUE_ZERO = "__wp_oz"
+_OPAQUE_HELPER = (
+    "static inline __attribute__((always_inline)) int __wp_opaque_zero() {\n"
+    "    volatile int z = 0;\n"
+    "    return z;\n"
+    "}\n"
+)
+_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "do", "else"}
+
+
+def _big_aggregates(source: str, min_bytes: int) -> tuple[set[str], set[str]]:
+    """Identifiers that name a private aggregate of ``min_bytes`` or more:
+    ``(struct_vars, array_vars)``. Struct variables are locals or parameters
+    (by value or ``thread T&``) of an array-holding struct type; array
+    variables are ``T name[N]...`` locals."""
+    structs = _struct_sizes(source)
+    big_types = {t for t, (size, has_array) in structs.items() if has_array and size >= min_bytes}
+    struct_vars: set[str] = set()
+    if big_types:
+        types = "|".join(sorted(map(re.escape, big_types), key=len, reverse=True))
+        for m in re.finditer(rf"\b(?:{types})\s*&?\s*(?!operator\b)([A-Za-z_]\w*)\s*(?=[;=,)\[])", source):
+            struct_vars.add(m.group(1))
+        # ``auto copy = big;``
+        changed = True
+        while changed:
+            changed = False
+            for m in re.finditer(r"\bauto\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;", source):
+                if m.group(2) in struct_vars and m.group(1) not in struct_vars:
+                    struct_vars.add(m.group(1))
+                    changed = True
+    array_vars: set[str] = set()
+    body = _STRUCT_DEF.sub("", source)
+    for m in _DECL.finditer(body):
+        if not m.group("dims"):
+            continue
+        t = _scalar_type_bytes(m.group("type"), structs)
+        if t is not None and t[0] * _dims_count(m.group("dims")) >= min_bytes:
+            array_vars.add(m.group("name"))
+    return struct_vars, array_vars
+
+
+def _match_bracket(source: str, open_idx: int) -> int:
+    """Index of the ``]`` closing the ``[`` at ``open_idx`` (-1 if unbalanced)."""
+    depth = 0
+    for i in range(open_idx, len(source)):
+        ch = source[i]
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+            if depth == 0:
+                return i if ch == "]" else -1
+    return -1
+
+
+def _rewrite_subscripts(source: str, pattern: re.Pattern[str], type_names: set[str] | None = None) -> str:
+    """Replace ``<match>[expr]`` by ``<match>[(expr) + __wp_oz]``; ``pattern``
+    must end right before the ``[`` (whitespace allowed). With ``type_names``,
+    a match preceded by one of those words is a declaration and is skipped."""
+    out: list[str] = []
+    pos = 0
+    for m in pattern.finditer(source):
+        start = m.end()
+        while start < len(source) and source[start] in " \t":
+            start += 1
+        if m.start() < pos or start >= len(source) or source[start] != "[":
+            continue
+        if type_names is not None:
+            prev = re.search(r"([A-Za-z_]\w*)\s*&?\s*$", source[max(0, m.start() - 80) : m.start()])
+            if prev and prev.group(1) in type_names:
+                continue
+        end = _match_bracket(source, start)
+        if end < 0:
+            continue
+        inner = source[start + 1 : end]
+        out.append(source[pos:start])
+        out.append(f"[({inner}) + {OPAQUE_ZERO}]")
+        pos = end + 1
+    out.append(source[pos:])
+    return "".join(out)
+
+
+def _function_bodies(source: str) -> list[tuple[int, int]]:
+    """``(open, close)`` brace indices of the top-level function bodies."""
+    bodies: list[tuple[int, int]] = []
+    depth = 0
+    i = 0
+    n = len(source)
+    open_at = -1
+    line_start = True
+    while i < n:
+        ch = source[i]
+        if line_start and ch == "#":
+            # preprocessor line (with continuations)
+            while i < n and not (source[i] == "\n" and source[i - 1] != "\\"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            j = source.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n and source[j] != '"':
+                j += 2 if source[j] == "\\" else 1
+            i = j + 1
+            continue
+        if ch == "\n":
+            line_start = True
+            i += 1
+            continue
+        if not ch.isspace():
+            line_start = False
+        if ch == "{":
+            if depth == 0:
+                k = i - 1
+                while k >= 0 and source[k].isspace():
+                    k -= 1
+                is_func = False
+                if k >= 0 and source[k] == ")":
+                    # identifier before the matching "("
+                    d = 0
+                    j = k
+                    while j >= 0:
+                        if source[j] == ")":
+                            d += 1
+                        elif source[j] == "(":
+                            d -= 1
+                            if d == 0:
+                                break
+                        j -= 1
+                    before = source[max(0, j - 200) : j]
+                    w = re.search(r"([A-Za-z_]\w*)\s*$", before)
+                    is_func = (bool(w) and w.group(1) not in _KEYWORDS) or bool(
+                        re.search(r"\boperator\s*[^\w\s(]+\s*$", before)
+                    )
+                open_at = i if is_func else -1
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and open_at >= 0:
+                bodies.append((open_at, i))
+                open_at = -1
+        i += 1
+    return bodies
+
+
+def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> str:
+    """Index every private aggregate of ``min_bytes`` or more through an
+    opaque zero (a ``volatile`` load), so that no access has a compile-time
+    constant index: the compiler keeps such arrays in addressable private
+    memory with run-time addressing, which it compiles correctly, instead of
+    splitting them into registers (spill bug) or mixing run-time stores with
+    constant-offset loads (stale-load bug)."""
+    struct_vars, array_vars = _big_aggregates(source, min_bytes)
+    if not struct_vars and not array_vars:
+        return source
+    out = source
+    if struct_vars:
+        names = "|".join(sorted(map(re.escape, struct_vars), key=len, reverse=True))
+        out = _rewrite_subscripts(out, re.compile(rf"(?<![\w.])(?:{names})\s*\.\s*c\b"))
+    if array_vars:
+        names = "|".join(sorted(map(re.escape, array_vars), key=len, reverse=True))
+        # not the declaration ``T name[N]`` (a type name right before)
+        type_names = set(_SCALAR_BYTES) | set(_struct_sizes(out)) | {"thread", "const", "volatile"}
+        type_names |= {f"{b}{n}" for b in ("float", "int", "uint", "half", "short", "ushort", "char", "uchar", "bool") for n in "234"}
+        out = _rewrite_subscripts(out, re.compile(rf"(?<![\w.>])(?:{names})\b(?=\s*\[)"), type_names)
+    # declare the opaque zero at the top of every function that uses it
+    pieces: list[str] = []
+    pos = 0
+    for open_at, close_at in _function_bodies(out):
+        if OPAQUE_ZERO in out[open_at:close_at]:
+            pieces.append(out[pos : open_at + 1])
+            pieces.append(f"\n    const int {OPAQUE_ZERO} = __wp_opaque_zero();")
+            pos = open_at + 1
+    pieces.append(out[pos:])
+    out = "".join(pieces)
+    marker = "using namespace metal;\n"
+    k = out.find(marker)
+    if k >= 0:
+        return out[: k + len(marker)] + _OPAQUE_HELPER + out[k + len(marker) :]
+    return _OPAQUE_HELPER + out

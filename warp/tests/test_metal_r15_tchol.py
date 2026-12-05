@@ -53,9 +53,26 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         # many < 32-element arrays stay unrolled
         small = "void f() {\n" + "".join(f"    float a{i}[31];\n" for i in range(14)) + "}\n"
         self.assertFalse(g.needs_guard(small))
-        tg = "void f() {\n    threadgroup float a[1024];\n    float b[40];\n}\n"
-        self.assertEqual(g.private_aggregates(tg), (160, 160))
+        tg = "void f() {\n    threadgroup float a[1024];\n    float b[31];\n}\n"
+        self.assertEqual(g.private_aggregates(tg), (124, 124))
         self.assertFalse(g.needs_guard(tg))
+        # Warp's matrix structs are not counted (Kamino's wp_mat66 kernels stay as they are)
+        mat = "struct wp_mat6x6_float { float c[36]; };\nvoid f() {\n    wp_mat6x6_float a;\n    wp_mat6x6_float b;\n}\n"
+        self.assertFalse(g.needs_guard(mat))
+        # a single 33-float array is enough (stale constant-offset loads)
+        self.assertTrue(g.needs_guard("void f() {\n    float b[33];\n}\n"))
+        # opaque indexing: every subscript of a big aggregate goes through __wp_oz, declared per function
+        src = (
+            "using namespace metal;\nstruct T { float c[40]; };\n"
+            "inline thread T& operator+=(thread T& a, T b) {\n    for (int i = 0; i < 40; ++i) a.c[i] += b.c[i];\n    return a;\n}\n"
+            "[[kernel]] void k(device float* x [[buffer(0)]]) {\n    T a;\n    float arr[40] = {};\n"
+            "    x[0] = a.c[3] + arr[ 5 ];\n}\n"
+        )
+        out = g.opaque_indices(src)
+        self.assertIn("a.c[(i) + __wp_oz] += b.c[(i) + __wp_oz]", out)
+        self.assertIn("x[0] = a.c[(3) + __wp_oz] + arr[( 5 ) + __wp_oz];", out)
+        self.assertIn("float arr[40] = {};", out)
+        self.assertEqual(out.count("const int __wp_oz = __wp_opaque_zero();"), 2)
         self.assertTrue(g.needs_guard("void f() {\n    float b[40];\n    float c[16][2];\n    float d[8];\n}\n"))
 
 
