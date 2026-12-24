@@ -13166,6 +13166,18 @@ _INTRINSIC_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # requires the *final* parameter name. It's rewritten inside
     # ``_finalize`` after the ``var_<argname>`` -> ``<argname>`` rename
     # (see ``_LOWER_BOUND_4ARG_PAT`` / ``_LOWER_BOUND_2ARG_PAT``).
+    # ``wp.cast(x, dtype)`` (Warp 1.20) reinterprets the bits of ``x``:
+    # ``wp::cast<wp::uint32>(x)`` -> ``as_type<uint>(x)``. MSL's ``as_type``
+    # rejects operands of a different size at compile time, like the native
+    # ``static_assert``; struct operands and (emulated or demoted) float64
+    # are not scalars of the target's size there either, so they stay loud.
+    (
+        re.compile(
+            r"wp::cast\s*<\s*(?:wp::)?(float16|float32|float|int8|int16|int32|int64|int|"
+            r"uint8|uint16|uint32|uint64|uint)\s*>\s*\(\s*([^()]+?)\s*\)"
+        ),
+        lambda m: f"as_type<{_CAST_TARGET_MSL[m.group(1)]}>({m.group(2)})",
+    ),
     # Strip Warp scalar-type cast wrappers ``wp::T(x)``. Includes the unsuffixed
     # Python-style names ``wp::float``, ``wp::int``, etc. that Warp emits for
     # ``float(x)`` / ``int(x)`` constructor calls in user code.

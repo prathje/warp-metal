@@ -1559,18 +1559,34 @@ def fold_empty_struct_array_fields(
                 sources.setdefault(m.group("dst"), set()).add(m.group("src"))
             else:
                 bad.add(m.group("dst"))
-    # Any write through a pointer to one of its array fields disqualifies it.
+    # A write through a pointer to an array field disqualifies that FIELD of
+    # the struct (and of every copy of it); the struct's other array fields
+    # stay empty. mujoco_warp's ``Geom`` is filled per geom type: a flex
+    # element sets ``polyvert`` and never ``vert`` / ``graph``, a mesh geom
+    # sets ``vert`` / ``graph`` but not the ``mesh_poly*`` arrays. Writes to
+    # value fields (``geom.pos = ...``) say nothing about the array fields.
+    bad_fields: set[tuple[str, str]] = set()
     for n in leaves:
         for mm in re.finditer(r"\bwp::(?:store|assign|copy_into)\s*\(\s*var_(\w+)", n.raw):
             if mm.group(1) in field_ptr:
-                bad.add(field_ptr[mm.group(1)][0])
+                root, field = field_ptr[mm.group(1)]
+                if field in array_fields(types[root]):
+                    bad_fields.add((root, field))
     changed = True
     while changed:
         changed = False
         for lbl, srcs in sources.items():
-            if lbl not in bad and srcs & bad:
+            if lbl in bad:
+                continue
+            if srcs & bad:
                 bad.add(lbl)
                 changed = True
+                continue
+            for src in srcs:
+                for field in array_fields(types[lbl]):
+                    if (src, field) in bad_fields and (lbl, field) not in bad_fields:
+                        bad_fields.add((lbl, field))
+                        changed = True
     empty_roots = candidates - bad
     if not empty_roots:
         return nodes, set()
@@ -1598,7 +1614,7 @@ def fold_empty_struct_array_fields(
         m = _FIELD_PTR_PAT.match(raw)
         if m:
             root, field = m.group("root"), m.group("field")
-            if root in empty_roots and field in array_fields(types[root]):
+            if root in empty_roots and field in array_fields(types[root]) and (root, field) not in bad_fields:
                 eptr.add(m.group("lhs"))
                 skip.add(m.group("lhs"))
                 return []

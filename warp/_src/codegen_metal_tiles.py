@@ -803,8 +803,11 @@ class TileExt:
         shape = self._shape(lhs)
         if shape is None or lhs not in self.dims:
             raise MetalCodegenError(f"MSL codegen: tile_load_indexed with unknown tile shapes ({m.group(0)!r})")
-        if self.vec_n.get(lhs, 0):
-            raise MetalCodegenError("MSL codegen: tile_load_indexed of vec elements is not supported on Metal")
+        vn = self.vec_n.get(lhs, 0)
+        if vn and lhs in self.smem:
+            raise MetalCodegenError(
+                "MSL codegen: threadgroup-resident tile_load_indexed of vec elements is not supported on Metal"
+            )
         # ``(arr, lead_0..lead_k, indices, axis, off_0..off_{nd-1})``: one
         # offset per dim of the (viewed) array, which has the tile's rank;
         # leading slice indices come from folding ``arr[i]`` views.
@@ -822,11 +825,38 @@ class TileExt:
         if idx_label not in self.dims:
             raise MetalCodegenError(f"MSL codegen: tile_load_indexed with an unknown index tile ({m.group(0)!r})")
         arr_name = _lbl(arr)
-        base = _build_flat_base_expr(arr_name, lead, inner_dims=nd)
+        # A vec-element array is bound as scalars with the component as an
+        # extra innermost dim (as in ``tile_load``), so the base offset of
+        # the leading indices counts it.
+        base = _build_flat_base_expr(arr_name, lead, inner_dims=nd + (1 if vn else 0))
         nl = len(lead)
         n = math.prod(shape)
         dst = self._elem(f"var_{lhs}", lhs, "_li_k")
         zero = f"({self.dims[lhs][2]})0"
+        if vn:
+            # Vec / quat / transform elements: gather ``vn`` scalars per
+            # element; an out-of-range index reads a zero element.
+            if nd == 1:
+                pre = f"const int _li_r = ({offs[0]}) + (({axis}) == 0 ? (int)({self._elem(idx_t, idx_label, '_li_k')}) : _li_k); "
+                ok = f"_li_r >= 0 && _li_r < (int){arr_name}_shape[{nl}]"
+                flat = "_li_r"
+            else:
+                cols = shape[1]
+                pre = (
+                    f"const int _li_i = _li_k / {cols}; const int _li_j = _li_k % {cols}; "
+                    f"const int _li_r = ({offs[0]}) + (({axis}) == 0 ? (int)({self._elem(idx_t, idx_label, '_li_i')}) : _li_i); "
+                    f"const int _li_c = ({offs[1]}) + (({axis}) == 1 ? (int)({self._elem(idx_t, idx_label, '_li_j')}) : _li_j); "
+                )
+                ok = (
+                    f"_li_r >= 0 && _li_r < (int){arr_name}_shape[{nl}] && _li_c >= 0 && "
+                    f"_li_c < (int){arr_name}_shape[{nl + 1}]"
+                )
+                flat = f"(_li_r * (int){arr_name}_shape[{nl + 1}] + _li_c)"
+            body = " ".join(
+                f"{self._elem(f'var_{lhs}', lhs, '_li_k', c)} = _li_ok ? {arr}[{base} + {flat} * {vn} + {c}] : {zero};"
+                for c in range(vn)
+            )
+            return f"for (int _li_k = 0; _li_k < {n}; ++_li_k) {{ {pre}const bool _li_ok = {ok}; {body} }}"
 
         def idx_at(c: str) -> str:
             return self._elem(idx_t, idx_label, c)
