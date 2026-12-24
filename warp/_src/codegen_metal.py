@@ -29073,9 +29073,10 @@ def _check_tiled_lane_exchange(kernel, artifact, dim, dims: tuple, block_dim: in
         raise MetalCodegenError(
             f"Kernel '{kernel.key}' (wp.launch_tiled, block_dim={block_dim}) reads its lane of wp.tid(), passes "
             "per-lane values between lanes through a wp.tile() and never reads wp.block_dim(): every lane does "
-            "its own share of the work. Metal runs such a kernel as real lanes only with block_dim=32 (and tile "
-            "ops that have a per-lane lowering); at this width it would run lane 0 alone and silently skip the "
-            "rest. Launch with block_dim=32, or stride over wp.block_dim() so one lane can do a block's work."
+            "its own share of the work. Metal runs a kernel as real lanes only with block_dim=32 and tile ops "
+            "that all have a per-lane lowering; this launch would run lane 0 alone and silently skip the rest. "
+            "Use block_dim=32 with per-lane tile ops, or stride over wp.block_dim() so one lane can do a "
+            "block's work."
         )
 
 
