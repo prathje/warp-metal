@@ -11,7 +11,8 @@
 - ``wp.tile_reduce(fn, wp.tile(struct))`` in a block that runs as one thread;
 - one-element ``wp.tile_load`` / ``wp.tile_store`` of vec elements;
 - array locals bound in both branches of an ``if`` (array phis);
-- ``wp.tile_empty``.
+- ``wp.tile_empty``;
+- ``wp.tile_cholesky_inplace(..., zero_opposite=False)``.
 """
 
 import textwrap
@@ -543,6 +544,91 @@ class TestMetalR16V4Gaps(unittest.TestCase):
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_cholesky_inplace_keeps_opposite_triangle(self):
+        # mujoco_warp v4.2 passes zero_opposite=False at every tile Cholesky.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            def make(N, upper):
+                @wp.kernel(module="unique", enable_backward=False)
+                def k(a: wp.array3d[float], b: wp.array2d[float], fac: wp.array3d[float], x: wp.array2d[float],
+                      x2: wp.array2d[float]):
+                    w = wp.tid()
+                    t = wp.tile_load(a[w], shape=(N, N), storage="shared")
+                    rhs = wp.tile_load(b[w], shape=N, storage="shared")
+                    if wp.static(upper):
+                        wp.tile_cholesky_inplace(t, fill_mode="upper", zero_opposite=False)
+                        wp.tile_store(fac[w], t)
+                        sol = wp.tile_cholesky_solve(t, rhs, fill_mode="upper")
+                        wp.tile_store(x[w], sol)
+                        wp.tile_cholesky_solve_inplace(t, rhs, fill_mode="upper")
+                    else:
+                        wp.tile_cholesky_inplace(t, fill_mode="lower", zero_opposite=False)
+                        wp.tile_store(fac[w], t)
+                        sol = wp.tile_cholesky_solve(t, rhs, fill_mode="lower")
+                        wp.tile_store(x[w], sol)
+                        wp.tile_cholesky_solve_inplace(t, rhs, fill_mode="lower")
+                    wp.tile_store(x2[w], rhs)
+
+                @wp.kernel(module="unique", enable_backward=False)
+                def k_reg(a: wp.array3d[float], b: wp.array3d[float], fac: wp.array3d[float], x: wp.array3d[float]):
+                    w = wp.tid()
+                    t = wp.tile_load(a[w], shape=(N, N))
+                    y = wp.tile_load(b[w], shape=(N, 1))
+                    if wp.static(upper):
+                        wp.tile_cholesky_inplace(t, fill_mode="upper", zero_opposite=False)
+                        wp.tile_store(fac[w], t)
+                        wp.tile_lower_solve_inplace(wp.tile_transpose(t), y)
+                        wp.tile_upper_solve_inplace(t, y)
+                    else:
+                        wp.tile_cholesky_inplace(t, fill_mode="lower", zero_opposite=False)
+                        wp.tile_store(fac[w], t)
+                        wp.tile_lower_solve_inplace(t, y)
+                        wp.tile_upper_solve_inplace(wp.tile_transpose(t), y)
+                    wp.tile_store(x[w], y)
+
+                return k, k_reg
+
+            rng = np.random.default_rng(5)
+            nw = 3
+            for N in (1, 3, 8, 26, 40):
+                A = rng.normal(size=(nw, N, N)).astype(np.float32)
+                spd = (A @ A.transpose(0, 2, 1) + N * np.eye(N, dtype=np.float32)).astype(np.float32)
+                # different junk in the two triangles: only fill_mode's may be read
+                junk = rng.normal(size=(nw, N, N)).astype(np.float32) * 7.0
+                rhs = rng.normal(size=(nw, N)).astype(np.float32)
+                ref = np.linalg.solve(spd.astype(np.float64), rhs.astype(np.float64)[..., None])[..., 0]
+                for upper in (False, True):
+                    a_in = np.where(np.triu(np.ones((N, N), bool)) if upper else np.tril(np.ones((N, N), bool)), spd, junk)
+                    opp = ~(np.triu(np.ones((N, N), bool)) if upper else np.tril(np.ones((N, N), bool)))
+                    k, k_reg = make(N, upper)
+                    # 1x1 triangular solves have no Metal lowering (loud MSL compile error)
+                    for kern, bd in ((k, 32), (k, 1), (k_reg, 1))[: 3 if N > 1 else 2]:
+                        res = {}
+                        for dev in ("cpu", "metal:0"):
+                            fac = wp.zeros((nw, N, N), dtype=float, device=dev)
+                            if kern is k:
+                                b_in = rhs
+                                outs = [fac] + [wp.zeros((nw, N), dtype=float, device=dev) for _ in range(2)]
+                            else:
+                                b_in = rhs[:, :, None]
+                                outs = [fac, wp.zeros((nw, N, 1), dtype=float, device=dev)]
+                            wp.launch_tiled(kern, dim=nw, inputs=[wp.array(a_in, device=dev), wp.array(b_in, device=dev)],
+                                            outputs=outs, block_dim=bd, device=dev)
+                            res[dev] = [o.numpy().reshape(nw, -1) if o is not fac else o.numpy() for o in outs]
+                        tag = f"N={N} upper={upper} {kern.key} block_dim={bd}"
+                        # the opposite triangle keeps its input values, bit for bit
+                        np.testing.assert_array_equal(res["metal:0"][0][:, opp], a_in[:, opp], err_msg=tag)
+                        np.testing.assert_array_equal(res["cpu"][0][:, opp], a_in[:, opp], err_msg=tag)
+                        for c, m in zip(res["cpu"], res["metal:0"]):
+                            np.testing.assert_allclose(m, c, rtol=2e-4, atol=2e-5, err_msg=tag)
+                        for xs in res["metal:0"][1:]:
+                            np.testing.assert_allclose(xs, ref, rtol=5e-3, atol=5e-4, err_msg=tag)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=900)
 
 
 if __name__ == "__main__":

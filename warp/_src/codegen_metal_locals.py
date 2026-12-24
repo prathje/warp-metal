@@ -1719,6 +1719,11 @@ def fold_empty_struct_array_fields(
                 return _to_nodes([f"{indent}var_{lhs} = 0;"])
             if fn == "len" and first in earr:
                 return _to_nodes([f"{indent}var_{lhs} = 0;"])
+            if fn == "where" and len(args) == 3 and all(a.startswith("var_") and a[4:] in earr for a in args[1:]):
+                # a phi of two empty arrays is empty
+                earr.add(lhs)
+                skip.add(lhs)
+                return []
             if fn in ("address", "view") and first in earr:
                 (elem_p if fn == "address" else earr).add(lhs)
                 skip.add(lhs)

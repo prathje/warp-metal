@@ -9096,8 +9096,8 @@ def _emit_tile_cholesky_coop(n: int, msl_scalar: str) -> str:
     return "\n".join(parts)
 
 
-def _emit_tile_cholesky_inplace(n: int, msl_scalar: str) -> str:
-    """Emit ``wp_tile_NxN_<scalar>_cholesky_inplace`` — same body as
+def _emit_tile_cholesky_inplace(n: int, msl_scalar: str, keep_opposite: bool = False) -> str:
+    """Emit ``wp_tile_NxN_<scalar>_cholesky_inplace[_keep]`` — same body as
     :func:`_emit_tile_cholesky` but mutates the input tile in place
     (no ``L = A`` copy, no return value).
 
@@ -9114,7 +9114,10 @@ def _emit_tile_cholesky_inplace(n: int, msl_scalar: str) -> str:
     own work.
     """
     name = f"wp_tile_{n}x{n}_{msl_scalar}"
-    parts: list[str] = [f"__attribute__((noinline)) void {name}_cholesky_inplace(thread {name}& L) {{"]
+    # ``keep_opposite`` (``zero_opposite=False``): the strict upper triangle
+    # keeps its input values; the factorization only reads the lower one.
+    suffix = "_keep" if keep_opposite else ""
+    parts: list[str] = [f"__attribute__((noinline)) void {name}_cholesky_inplace{suffix}(thread {name}& L) {{"]
     parts.append("    #pragma clang loop unroll(disable)")
     parts.append(f"    for (int j = 0; j < {n}; ++j) {{")
     parts.append(f"        {msl_scalar} d = L.c[j*{n} + j];")
@@ -9137,7 +9140,8 @@ def _emit_tile_cholesky_inplace(n: int, msl_scalar: str) -> str:
     parts.append(f"            {msl_scalar} s = L.c[i*{n} + j];")
     parts.append(f"            for (int k = 0; k < j; ++k) s = metal::fma(-L.c[i*{n} + k], L.c[j*{n} + k], s);")
     parts.append(f"            L.c[i*{n} + j] = s * inv;")
-    parts.append(f"            L.c[j*{n} + i] = {_sc_zero(msl_scalar)};")
+    if not keep_opposite:
+        parts.append(f"            L.c[j*{n} + i] = {_sc_zero(msl_scalar)};")
     parts.append("        }")
     parts.append("    }")
     parts.append("}")
@@ -10039,7 +10043,9 @@ def _emit_tile_cholesky_solve_smem_1(n: int, msl_scalar: str, upper: bool = Fals
     return "\n".join(parts)
 
 
-def _emit_tile_cholesky_inplace_smem(n: int, msl_scalar: str, upper: bool = False) -> str:
+def _emit_tile_cholesky_inplace_smem(
+    n: int, msl_scalar: str, upper: bool = False, keep_opposite: bool = False
+) -> str:
     """Emit ``wp_tile_NxN_<scalar>_cholesky_inplace_smem[_upper]`` — the
     cooperative, threadgroup-resident form of ``tile_cholesky_inplace``.
 
@@ -10062,10 +10068,14 @@ def _emit_tile_cholesky_inplace_smem(n: int, msl_scalar: str, upper: bool = Fals
     def at(r: str, c: str) -> str:
         return f"smem[({c})*{n} + ({r})]" if upper else f"smem[({r})*{n} + ({c})]"
 
-    suffix = "_upper" if upper else ""
+    suffix = ("_upper" if upper else "") + ("_keep" if keep_opposite else "")
     parts: list[str] = []
     parts.append(f"inline void {name}_cholesky_inplace_smem{suffix}(threadgroup {msl_scalar}* smem, uint lane) {{")
     parts += _smem_cholesky_body(n, msl_scalar, at, "mul")
+    if keep_opposite:
+        # ``zero_opposite=False``: the body only wrote the factored triangle.
+        parts.append("}")
+        return "\n".join(parts)
     parts.append(f"    for (uint e = lane; e < {nn}u; e += 32u) {{")
     parts.append(f"        uint i = e / {n}u;")
     parts.append(f"        uint j = e - i * {n}u;")
@@ -11569,6 +11579,13 @@ def _build_kernel_header(source: str) -> str:
             chol_inplace_seen.add((r_, m.group(3)))
     for n_, sc_ in sorted(chol_inplace_seen):
         parts.append(_emit_tile_cholesky_inplace(n_, sc_))
+    chol_inplace_keep_seen = {
+        (int(m.group(1)), m.group(3))
+        for m in re.finditer(r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_inplace_keep\b", source)
+        if m.group(1) == m.group(2)
+    }
+    for n_, sc_ in sorted(chol_inplace_keep_seen):
+        parts.append(_emit_tile_cholesky_inplace(n_, sc_, keep_opposite=True))
     lsolve_pat = re.compile(r"\bwp_tile_lower_solve_(\d+)x(\d+)_(\w+)_inplace\b(?!_transposed)")
     usolve_pat = re.compile(r"\bwp_tile_upper_solve_(\d+)x(\d+)_(\w+)_inplace\b(?!_transposed)")
     lsolve_t_pat = re.compile(r"\bwp_tile_lower_solve_(\d+)x(\d+)_(\w+)_inplace_transposed\b")
@@ -11707,6 +11724,14 @@ def _build_kernel_header(source: str) -> str:
         (
             r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_inplace_smem_upper\b",
             lambda n_, sc_: _emit_tile_cholesky_inplace_smem(n_, sc_, upper=True),
+        ),
+        (
+            r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_inplace_smem_keep\b",
+            lambda n_, sc_: _emit_tile_cholesky_inplace_smem(n_, sc_, keep_opposite=True),
+        ),
+        (
+            r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_inplace_smem_upper_keep\b",
+            lambda n_, sc_: _emit_tile_cholesky_inplace_smem(n_, sc_, upper=True, keep_opposite=True),
         ),
         (
             r"\bwp_tile_(\d+)x(\d+)_(\w+)_cholesky_solve_smem_upper_1\b",
@@ -13555,6 +13580,13 @@ def _cholesky_tpl_upper(call: str) -> bool:
     (``fill_mode="upper"``) variant: its first template argument is ``true``."""
     m = re.search(r"<\s*(\w+)", call)
     return m is not None and m.group(1) in ("true", "1")
+
+
+def _cholesky_tpl_keep_opposite(call: str) -> bool:
+    """Whether a ``wp::tile_cholesky_inplace<Upper, ZeroOpposite>(...)`` call
+    passes ``zero_opposite=False`` (its second template argument)."""
+    m = re.search(r"<\s*\w+\s*,\s*(\w+)\s*>", call)
+    return m is not None and m.group(1) in ("false", "0")
 
 
 # ``var_T = wp::tile_transpose(var_S);`` as a whole IR statement.
@@ -16412,15 +16444,18 @@ def _translate_tile_intrinsics(
             return m.group(0)
         if rows == 1:
             return f"{tile_arg} = metal::precise::sqrt({tile_arg})"
+        # ``zero_opposite=False`` (second template argument, Warp >= 1.20):
+        # the triangle opposite ``fill_mode`` keeps its input values.
+        keep = "_keep" if _cholesky_tpl_keep_opposite(m.group(0)) else ""
         if tile_label in smem_tiles:
             # Threadgroup-resident (see ``_plan_smem_alias_groups``): factor
             # the arena slot in place, all 32 lanes cooperating.
             suffix = "_upper" if _cholesky_tpl_upper(m.group(0)) else ""
             return (
-                f"wp_tile_{rows}x{cols}_{scalar}_cholesky_inplace_smem{suffix}"
+                f"wp_tile_{rows}x{cols}_{scalar}_cholesky_inplace_smem{suffix}{keep}"
                 f"({_smem_slot(smem_tiles[tile_label])}, _coop_lane)"
             )
-        helper = f"wp_tile_{rows}x{cols}_{scalar}_cholesky_inplace"
+        helper = f"wp_tile_{rows}x{cols}_{scalar}_cholesky_inplace{keep}"
         if _cholesky_tpl_upper(m.group(0)):
             # ``fill_mode="upper"``: A = U^T U with U upper-triangular (lower
             # part zeroed), read from A's upper triangle. Factor A^T in lower
@@ -19168,20 +19203,12 @@ def _check_deterministic_mode_supported(kernel, adj) -> None:
         )
 
 
-# ``wp.tile_cholesky_inplace(..., zero_opposite=False)`` (Warp >= 1.20) emits a
-# second ``false`` template argument. The Metal Cholesky helpers always zero
-# the opposite triangle, so that request would silently differ from CPU/CUDA.
-_CHOL_INPLACE_KEEP_OPPOSITE_RE = re.compile(r"\bwp::tile_cholesky_inplace\s*<\s*\w+\s*,\s*(?:false|0)\s*>")
-
-
 def _check_unsupported_ir_forms(adj) -> None:
-    """Reject IR forms the Metal translators accept but would lower differently from CPU/CUDA."""
-    if _ir_matches(adj, _CHOL_INPLACE_KEEP_OPPOSITE_RE):
-        raise MetalCodegenError(
-            f"Kernel {adj.fun_name!r}: wp.tile_cholesky_inplace(..., zero_opposite=False) is not supported "
-            "on Metal devices (the Metal factorization always zeroes the opposite triangle). Use the default "
-            "zero_opposite=True, or run the kernel on a CPU or CUDA device."
-        )
+    """Reject IR forms the Metal translators accept but would lower differently from CPU/CUDA.
+
+    (None at present: ``wp.tile_cholesky_inplace(..., zero_opposite=False)``
+    was refused here until the factorization helpers gained ``_keep`` forms.)
+    """
 
 
 def _callee_ir_snapshot(adj) -> tuple:
