@@ -2062,7 +2062,9 @@ def _inline_one_call(
             subs[f"var_{pname}"] = f"var_{copy_label}"
             var_types[copy_label] = ctype
             continue
-        if ctype.endswith("*") or "array_t" in ctype or "tile_t" in ctype:
+        if ctype.endswith("*") or "array_t" in ctype or "wp::tile_" in ctype:
+            # Tiles (``tile_shared_t`` / ``tile_register_t`` / ``tile_stack_t``)
+            # are ``tile_t&`` parameters in C++: writes reach the caller's tile.
             continue
         if isinstance(arg_var.type, Struct):
             # Struct locals are split into per-field MSL locals; register

@@ -63,6 +63,8 @@ _UNIFORM_RESULT_OPS = frozenset({"reduce", "sum", "min", "max", "from_thread"})
 _DISTRIBUTED_USE_OPS = frozenset(
     {"reduce", "sum", "min", "max", "scan_inclusive", "scan_exclusive", "extract", "map", "unary_map", "binary_map"}
 )
+# In-place ops whose target tile is the first argument.
+_ELEMENTWISE_INPLACE_OPS = frozenset({"add_inplace", "sub_inplace", "bit_and_inplace", "bit_or_inplace", "bit_xor_inplace"})
 _MAP_OPS = frozenset({"map", "unary_map", "binary_map"})
 
 
@@ -403,6 +405,8 @@ def analyze(
                         f"wp.tile_store() of a tile that every lane holds in full runs under lane-dependent "
                         f"control flow (in {t!r}, after {why()!r})"
                     )
+                elif args[-1] in taint:
+                    res.bad.append(f"wp.tile_store() of a tile whose contents differ between lanes (in {t!r})")
                 elif i not in res.replicated_stores:
                     res.replicated_stores.append(i)
             elif op in ("atomic_add", "atomic_sub") and args and args[-1] in repl_toks:
@@ -427,6 +431,9 @@ def analyze(
             return
         mi = _INPLACE_PAT.match(t)
         if mi and (mi.group(1) not in repl_toks or "tile_" not in t):
+            if mi.group(1) in repl_toks and (div or tainted(mi.group(2)) or "atomic_" in t):
+                # ``t[i, j] = v`` (``wp::assign``): one lane's copy would change.
+                lane_built(t)
             if div or tainted(mi.group(2)) or "atomic_" in t:
                 set_taint(mi.group(1), True)
                 if mi.group(1) in dist_toks and div:
@@ -436,8 +443,14 @@ def analyze(
         # statements): what it may write is lane-dependent if anything it
         # reads is, or if it runs under lane-dependent control flow.
         if div or tainted(t) or "atomic_" in t or "builtin_tid" in t:
-            data = tainted(t) or "atomic_" in t or "builtin_tid" in t
-            if data and any(op not in _TILE_READ_OPS and a in repl_toks for op, args in ops for a in args[:1]):
+            # An update in place (scatter, ``tile_add_inplace``) must happen on
+            # every lane alike: its operands and the flow that reaches it.
+            # Solvers (``tile_cholesky_inplace(fn, A)``) name their target last.
+            if any(
+                args[-1 if op.endswith("_inplace") and op not in _ELEMENTWISE_INPLACE_OPS else 0] in repl_toks
+                for op, args in ops
+                if args and op not in _TILE_READ_OPS
+            ):
                 # ``tile_scatter_add(t, i, j, v, mask)`` and the like with a lane's own operands.
                 lane_built(t)
             for tok in _TOK_PAT.findall(t):
