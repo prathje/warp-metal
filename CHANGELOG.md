@@ -6,6 +6,9 @@
 
 ### Added
 
+- Support `double` variables in `@wp.func_native` snippets on Metal devices. They are computed in exact emulated
+  binary64, bit-identical to the snippet's CPU branch; math functions without an exact emulation raise a
+  `MetalCodegenError`.
 - Keep Warp tiles resident in Metal threadgroup memory across `tile_load`, `tile_cholesky`,
   `tile_cholesky_solve`, and `tile_store` instead of copying them through a per-thread private struct in every
   cooperating lane, up to ~23x faster for a 35x35 factorize-and-solve. Add `warp.config.metal_threadgroup_tiles`

@@ -456,6 +456,14 @@ In both non-default modes ``wp.atomic_add``/``sub``/``min``/``max`` on a
 64-bit atomics); they are exact but much slower than a native atomic, and the
 MLX dispatch path rejects them.
 
+This setting governs ``float64`` *data*. ``double`` variables local to a
+``@wp.func_native`` snippet are always computed in emulated binary64, in every
+mode, because a snippet uses them on purpose. ``+ - * /``, comparisons,
+conversions, ``sqrt``, ``fabs``, ``floor``, ``ceil``, ``trunc``, and ``fma``
+are bit-exact with a CPU run; other math functions of ``double`` in a snippet
+raise at code generation. In a snippet that never says ``double``, unsuffixed
+literals such as ``0.5`` are ``float`` on Metal.
+
 Setting :data:`metal_demote_fp64` to ``True`` is equivalent to ``"demote"``
 and is kept for backward compatibility.
 """
