@@ -39,11 +39,19 @@ import re
 from dataclasses import dataclass
 
 from warp._src.codegen_metal_ast import (
+    Break,
     Comment,
+    Continue,
     Empty,
+    For,
+    If,
     MetalASTParseError,
     Node,
     Pragma,
+    Return,
+    While,
+    WhileCondBreak,
+    _DoWhileZero,
     _RawLine,
     _split_top_level_args,
     parse,
@@ -1266,6 +1274,55 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
         m = _ASSIGN_VOID_PAT.match(n.raw)
         if m and m.group("dst") in array_labels and m.group("dst") not in arg_ndim:
             rebound.add(m.group("dst"))
+    # Array phis: ``arr = wp::where(c, a, b)`` is what an ``if``/``else``
+    # binding an array local in both branches lowers to (mujoco_warp's
+    # render kernel picks ``hfield_bvh_id`` or ``mesh_bvh_id``). They join
+    # the selector scheme when both sides are kernel arguments or locals
+    # built from them by copies, views, assigns and other phis; any other
+    # source (a struct field load) is left to the view fold, which aliases
+    # a phi whose sides share one backing array.
+    where_at: dict[int, tuple[str, str, str, str]] = {}  # id(node) -> (lhs, cond, a, b)
+    phi_defs: dict[str, list[tuple[str, ...] | None]] = {}
+    for n in leaves:
+        raw = n.raw
+        m = _ASSIGN_VOID_PAT.match(raw)
+        if m and m.group("dst") in array_labels:
+            phi_defs.setdefault(m.group("dst"), []).append((m.group("src"),))
+            continue
+        m = _STRUCT_ASSIGN_PAT.match(raw)
+        if not m or m.group("lhs") not in array_labels or m.group("lhs") in arg_ndim:
+            continue
+        lhs = m.group("lhs")
+        mc = _ASSIGN_CALL_PAT.match(raw)
+        deps: tuple[str, ...] | None = None
+        if mc and mc.group("fn") == "where":
+            wargs = [x.strip() for x in _split_top_level_args(mc.group("args"))]
+            if len(wargs) == 3 and all(a.startswith("var_") for a in wargs[1:]):
+                deps = (wargs[1][4:], wargs[2][4:])
+                where_at[id(n)] = (lhs, wargs[0], deps[0], deps[1])
+        elif mc and mc.group("fn") == "view":
+            vargs = [x.strip() for x in _split_top_level_args(mc.group("args"))]
+            if vargs and vargs[0].startswith("var_") and vargs[0][4:] in arg_ndim:
+                deps = ()
+        else:
+            mcp = _COPY_ANY_PAT.match(raw)
+            if mcp:
+                deps = (mcp.group("src"),)
+        phi_defs.setdefault(lhs, []).append(deps)
+    resolvable = {lbl for lbl, defs in phi_defs.items() if all(d is not None for d in defs)}
+    changed = True
+    while changed:
+        changed = False
+        for lbl in list(resolvable):
+            if any(dep not in arg_ndim and dep not in resolvable for d in phi_defs[lbl] for dep in d):
+                resolvable.discard(lbl)
+                changed = True
+    where_at = {
+        k: v
+        for k, v in where_at.items()
+        if v[0] in resolvable and not (v[2] == v[3] and v[2] in arg_ndim)
+    }
+    rebound |= {v[0] for v in where_at.values()}
     if not rebound:
         return nodes, set()
     kname = getattr(adj, "fun_name", "?")
@@ -1291,6 +1348,10 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
         m = _COPY_ANY_PAT.match(raw)
         if m and m.group("lhs") in array_labels and (m.group("src") in array_labels or m.group("src") in arg_ndim):
             parent[find(m.group("lhs"))] = find(m.group("src"))
+        if id(n) in where_at:
+            lhs, _cond, wa, wb = where_at[id(n)]
+            parent[find(lhs)] = find(wa)
+            parent[find(wb)] = find(lhs)
     dyn_roots = {find(x) for x in rebound}
     members = {x for x in list(parent) if find(x) in dyn_roots and x in array_labels and x not in arg_ndim}
 
@@ -1303,6 +1364,7 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
     decls: list[Node] = []
     cands: dict[str, list[tuple[str, int]]] = {}
     cand_at: dict[int, int] = {}  # id(node) -> candidate
+    where_cand: dict[tuple[int, str], int] = {}  # (id(phi node), argument side) -> candidate
 
     def add_cand(group: str, cand: tuple[str, int]) -> int:
         lst = cands.setdefault(group, [])
@@ -1323,6 +1385,11 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
         m = _COPY_ANY_PAT.match(raw)
         if m and m.group("lhs") in members and m.group("src") in arg_ndim:
             cand_at[id(n)] = add_cand(find(m.group("lhs")), (m.group("src"), 0))
+        if id(n) in where_at:
+            lhs, _cond, wa, wb = where_at[id(n)]
+            for src in (wa, wb):
+                if src in arg_ndim:
+                    where_cand[(id(n), src)] = add_cand(find(lhs), (src, 0))
     nlead = {g: max((k for _b, k in lst), default=0) for g, lst in cands.items()}
     for mlabel in sorted(members):
         decls.append(_RawLine(raw=f"    int var_{mlabel}__sel = -1;"))
@@ -1385,6 +1452,27 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
                 out = [f"{indent}var_{lhs}__i{k} = {a};" for k, a in enumerate(args[1:])]
             out.append(f"{indent}var_{lhs}__sel = {c};")
             return _to_nodes(out)
+        if id(n) in where_at:
+            lhs, cond, wa, wb = where_at[id(n)]
+            indent = raw[: len(raw) - len(raw.lstrip())]
+            out_nodes: list[Node] = []
+            for src, c in ((wa, f"({cond})"), (wb, f"(!({cond}))")):
+                if (id(n), src) in where_cand:
+                    body = [f"{indent}    var_{lhs}__sel = {where_cand[(id(n), src)]};"]
+                elif src in members:
+                    body = [f"    {ln}" for ln in copy_member(indent, lhs, src)]
+                else:
+                    raise fail("unsupported source for a runtime-selected array local", raw)
+                out_nodes.append(
+                    If(
+                        raw=f"{indent}if {c} {{",
+                        cond=c,
+                        body=tuple(_to_nodes(body)),
+                        raw_open=f"{indent}if {c} {{",
+                        raw_close=f"{indent}}}",
+                    )
+                )
+            return out_nodes
         m = _ASSIGN_VOID_PAT.match(raw)
         if m and m.group("dst") in members:
             if m.group("src") not in members:
@@ -1559,18 +1647,34 @@ def fold_empty_struct_array_fields(
                 sources.setdefault(m.group("dst"), set()).add(m.group("src"))
             else:
                 bad.add(m.group("dst"))
-    # Any write through a pointer to one of its array fields disqualifies it.
+    # A write through a pointer to an array field disqualifies that FIELD of
+    # the struct (and of every copy of it); the struct's other array fields
+    # stay empty. mujoco_warp's ``Geom`` is filled per geom type: a flex
+    # element sets ``polyvert`` and never ``vert`` / ``graph``, a mesh geom
+    # sets ``vert`` / ``graph`` but not the ``mesh_poly*`` arrays. Writes to
+    # value fields (``geom.pos = ...``) say nothing about the array fields.
+    bad_fields: set[tuple[str, str]] = set()
     for n in leaves:
         for mm in re.finditer(r"\bwp::(?:store|assign|copy_into)\s*\(\s*var_(\w+)", n.raw):
             if mm.group(1) in field_ptr:
-                bad.add(field_ptr[mm.group(1)][0])
+                root, field = field_ptr[mm.group(1)]
+                if field in array_fields(types[root]):
+                    bad_fields.add((root, field))
     changed = True
     while changed:
         changed = False
         for lbl, srcs in sources.items():
-            if lbl not in bad and srcs & bad:
+            if lbl in bad:
+                continue
+            if srcs & bad:
                 bad.add(lbl)
                 changed = True
+                continue
+            for src in srcs:
+                for field in array_fields(types[lbl]):
+                    if (src, field) in bad_fields and (lbl, field) not in bad_fields:
+                        bad_fields.add((lbl, field))
+                        changed = True
     empty_roots = candidates - bad
     if not empty_roots:
         return nodes, set()
@@ -1598,7 +1702,7 @@ def fold_empty_struct_array_fields(
         m = _FIELD_PTR_PAT.match(raw)
         if m:
             root, field = m.group("root"), m.group("field")
-            if root in empty_roots and field in array_fields(types[root]):
+            if root in empty_roots and field in array_fields(types[root]) and (root, field) not in bad_fields:
                 eptr.add(m.group("lhs"))
                 skip.add(m.group("lhs"))
                 return []
@@ -1623,6 +1727,11 @@ def fold_empty_struct_array_fields(
                 return _to_nodes([f"{indent}var_{lhs} = 0;"])
             if fn == "len" and first in earr:
                 return _to_nodes([f"{indent}var_{lhs} = 0;"])
+            if fn == "where" and len(args) == 3 and all(a.startswith("var_") and a[4:] in earr for a in args[1:]):
+                # a phi of two empty arrays is empty
+                earr.add(lhs)
+                skip.add(lhs)
+                return []
             if fn in ("address", "view") and first in earr:
                 (elem_p if fn == "address" else earr).add(lhs)
                 skip.add(lhs)
@@ -1660,6 +1769,113 @@ def fold_empty_struct_array_fields(
     new_nodes = _map_leaves(nodes, rewrite)
     new_nodes = _map_leaves(new_nodes, lambda n: _drop_decl(n, skip))
     return new_nodes, skip
+
+
+# ---------------------------------------------------------------------------
+# Single-element tiles of struct values
+# ---------------------------------------------------------------------------
+# ``wp.tile_reduce(fn, wp.tile(pick))[0]`` with a ``@wp.struct`` value
+# (mujoco_warp's flex contact sampling reduces a pick struct over the block
+# with a tie-breaking user function). Where a block runs as one thread (every
+# Metal launch outside the cooperative lowering, and CPU), ``wp.tile(s)`` is a
+# one-element tile: the reduce returns that element without calling ``fn`` and
+# the extract reads it back. Struct locals are split per field, so there is no
+# tile storage to give them; the chain lowers to whole-struct copies instead.
+
+_STRUCT_TILE_CTYPE_PAT = re.compile(r"^wp::tile_(?:register|shared)_t<\s*(?P<elem>[A-Za-z_]\w*)\s*,")
+_STRUCT_TILE_SUFFIX = "__st"
+
+
+def fold_struct_element_tiles(
+    nodes: list[Node],
+    adj,
+    struct_locals: dict[str, object],
+    var_ctypes: dict[str, str],
+    coop: bool,
+) -> tuple[list[Node], set[str], dict[str, str]]:
+    """Lower one-element tiles of struct values to struct locals.
+
+    Returns ``(nodes, skip_decls, new_var_ctypes)``; the struct local that
+    replaces a tile ``T`` is ``T__st``, added to ``struct_locals``.
+    """
+    from warp._src.codegen import Struct  # noqa: PLC0415
+    from warp._src.codegen_metal import MetalCodegenError, _split_top_level_args  # noqa: PLC0415
+    from warp._src.codegen_metal_tiles import full_tile_shape  # noqa: PLC0415
+
+    types: dict[str, object] = {str(v.label): v.type for v in adj.variables if isinstance(v.type, Struct)}
+    types.update({k: v for k, v in struct_locals.items() if isinstance(v, Struct)})
+    if not types:
+        return nodes, set(), {}
+    struct_names = set()
+    for st in types.values():
+        struct_names.update(n for n in (getattr(st, "native_name", None), getattr(st, "key", None)) if n)
+    ctypes = {**{str(v.label): v.ctype() for v in adj.variables}, **var_ctypes}
+    tiles: dict[str, str] = {}
+    for label, ct in ctypes.items():
+        m = _STRUCT_TILE_CTYPE_PAT.match(ct or "")
+        if m and m.group("elem") in struct_names:
+            tiles[label] = ct
+    if not tiles:
+        return nodes, set(), {}
+
+    def fail(why: str, raw: str) -> Exception:
+        return MetalCodegenError(
+            f"Kernel {adj.fun_name!r}: tile of struct elements: {why} on Metal (statement: {raw.strip()!r})"
+        )
+
+    tile_type: dict[str, object] = {}
+    new_ctypes: dict[str, str] = {}
+
+    def bind(label: str, st, raw: str) -> str:
+        shape = full_tile_shape(tiles[label])
+        n = 1
+        for d in shape or (0,):
+            n *= d
+        if n != 1:
+            raise fail("only one-element tiles are supported", raw)
+        if coop:
+            raise fail("not supported in a block-cooperative kernel", raw)
+        prev = tile_type.setdefault(label, st)
+        if prev is not st:
+            raise fail("element type changes", raw)
+        new = f"{label}{_STRUCT_TILE_SUFFIX}"
+        struct_locals[new] = st
+        new_ctypes[new] = getattr(st, "native_name", "") or ""
+        return new
+
+    def rewrite(n: Node) -> list[Node]:
+        if isinstance(n, (Comment, Empty, Pragma)):
+            return [n]
+        raw = n.raw
+        if isinstance(n, _RawLine):
+            m = _DECL_PAT.match(raw)
+            if m and m.group("label") in tiles:
+                return []
+        m = _ASSIGN_CALL_PAT.match(raw)
+        if m:
+            fn, lhs, indent = m.group("fn"), m.group("lhs"), m.group("indent")
+            args = [x.strip() for x in _split_top_level_args(m.group("args"))]
+            labels = [a[4:] if a.startswith("var_") else "" for a in args]
+            if fn == "tile" and lhs in tiles and len(args) == 1:
+                st = types.get(labels[0])
+                if st is None:
+                    raise fail("the element is not a struct local", raw)
+                return _to_nodes([f"{indent}var_{bind(lhs, st, raw)} = {args[0]};"])
+            if fn == "tile_reduce" and lhs in tiles and len(args) == 2 and labels[1] in tile_type:
+                # one element: the result is that element, ``fn`` is not called
+                src = f"{labels[1]}{_STRUCT_TILE_SUFFIX}"
+                return _to_nodes([f"{indent}var_{bind(lhs, tile_type[labels[1]], raw)} = var_{src};"])
+            if fn in ("tile_extract", "untile") and args and labels[0] in tile_type and lhs not in tiles:
+                if types.get(lhs) is not tile_type[labels[0]]:
+                    raise fail("the extracted value is not a struct local of the element type", raw)
+                return _to_nodes([f"{indent}var_{lhs} = var_{labels[0]}{_STRUCT_TILE_SUFFIX};"])
+        for tok in _VAR_TOKEN_PAT.finditer(raw):
+            if tok.group(1) in tiles:
+                raise fail("unsupported operation", raw)
+        return [n]
+
+    new_nodes = _map_leaves(nodes, rewrite)
+    return new_nodes, set(tiles), new_ctypes
 
 
 def fold_array_copy_aliases(nodes: list[Node], adj, var_ctypes: dict[str, str]) -> tuple[list[Node], set[str]]:
@@ -1786,6 +2002,236 @@ def check_struct_copy_field_stores(nodes: list[Node], adj, struct_locals: dict[s
                     "locals by alias and cannot keep the two apart. Assign the field before copying, or use "
                     "separate struct locals"
                 )
+
+
+# Uses of an array local that read an element. On an empty array they are out
+# of bounds natively, so a valid program only reaches them once the array is
+# assigned, and the alias the view fold picks is then the right one. Every
+# other use (shape, len, truth test, a native call) sees the emptiness.
+_ELEMENT_USE_FNS = frozenset(("address", "index", "view", "array_store", "load", "copy", "assign", "store", "where"))
+
+
+def check_unassigned_struct_array_fields(
+    nodes: list[Node], adj, struct_locals: dict[str, object], empty_labels: set[str]
+) -> None:
+    """Reject reads that can see a struct local's array field before (or without) its assignment.
+
+    ``g = G()`` leaves array fields empty; ``if c: g.v = a`` or a later
+    ``g.v = a`` fills them. The view fold binds ``g.v`` to ``a`` for the
+    whole kernel, so ``g.v.shape`` would report ``a``'s shape on the paths
+    where the field is still empty (0 natively). A forward walk tracks which
+    fields may be unassigned at each statement and raises where a use can
+    tell. Fields that are never assigned are lowered exactly before this
+    runs (:func:`fold_empty_struct_array_fields`, whose folded labels are
+    ``empty_labels``: storing one of them leaves the target field empty).
+
+    The same holds for ``g = structs[i]; if c: g.v = a``: on the other path
+    ``g.v`` is the element's array, not ``a``. There every read is wrong, so
+    any load of the field raises while the loaded value may be in place.
+
+    Only fields that an array store reaches are checked. ``s = S(); if c: s =
+    structs[i]`` without one selects between the element and an empty struct
+    and is lowered exactly.
+    """
+    from warp._src.codegen import Struct  # noqa: PLC0415
+    from warp._src.codegen_metal import MetalCodegenError, _is_array_arg_type  # noqa: PLC0415
+
+    types: dict[str, object] = {str(v.label): v.type for v in adj.variables if isinstance(v.type, Struct)}
+    types.update({k: v for k, v in struct_locals.items() if isinstance(v, Struct)})
+    fields = {lbl: {f for f, v in st.vars.items() if _is_array_arg_type(v.type)} for lbl, st in types.items()}
+    fields = {lbl: fs for lbl, fs in fields.items() if fs}
+    if not fields:
+        return
+    kname = getattr(adj, "fun_name", "?")
+    ptrs: dict[str, tuple[str, str]] = {}  # pointer label -> (struct label, field)
+    # Fields with an array store that reaches them (also through struct copies).
+    stored: set[tuple[str, str]] = set()
+    copies: list[tuple[str, str]] = []
+    for n in _iter_leaves(nodes):
+        m = _FIELD_PTR_PAT.match(n.raw)
+        if m and m.group("field") in fields.get(m.group("root"), ()):
+            ptrs[m.group("lhs")] = (m.group("root"), m.group("field"))
+            continue
+        for mm in re.finditer(r"\bwp::(?:store|assign|copy_into)\s*\(\s*var_(\w+)", n.raw):
+            if mm.group(1) in ptrs:
+                stored.add(ptrs[mm.group(1)])
+        m = _COPY_ANY_PAT.match(n.raw)
+        if m and m.group("lhs") in fields:
+            copies.append((m.group("lhs"), m.group("src")))
+        m = _ASSIGN_VOID_PAT.match(n.raw)
+        if m and m.group("dst") in fields:
+            copies.append((m.group("dst"), m.group("src")))
+        m = _ASSIGN_CALL_PAT.match(n.raw)
+        if m and m.group("lhs") in fields and m.group("fn") == "where":
+            arms = [x.strip() for x in _split_top_level_args(m.group("args"))][1:]
+            copies.extend((m.group("lhs"), a[4:]) for a in arms if a.startswith("var_"))
+    size = -1
+    while size != len(stored):
+        size = len(stored)
+        stored |= {(dst, f) for dst, src in copies for f in fields[dst] if (src, f) in stored}
+    # State: ``(struct, field)`` / ``(array, None)`` that may be unassigned, and
+    # ``(struct, field, "loaded")`` that may still hold the array the struct was
+    # loaded with. Both only matter for ``stored`` fields. ``None`` in place of
+    # a set marks unreachable code.
+
+    def merge(a, b):
+        if a is None or b is None:
+            return b if a is None else a
+        return a | b
+
+    def fail(label: str, raw: str) -> Exception:
+        return MetalCodegenError(
+            f"Kernel {kname!r}: an array field of a struct local can be read before it is assigned, or on a path "
+            f"that does not assign it (line: {raw.strip()}). Metal binds such a field to the assigned array for the "
+            "whole kernel, so the read would not see its earlier value (an empty array, or the array the struct "
+            "was loaded with). Assign the field on every path before the read"
+        )
+
+    def unset(st: set, label: str) -> bool:
+        key = ptrs.get(label)
+        return label in empty_labels or (label, None) in st or (key in stored and key in st)
+
+    def set_loaded(st: set, label: str, f: str, loaded: bool) -> None:
+        (st.add if loaded else st.discard)((label, f, "loaded"))
+
+    def bind(st: set, label: str, empty: bool) -> None:
+        (st.add if empty else st.discard)((label, None))
+
+    def leaf(raw: str, st: set) -> None:
+        m = _FIELD_PTR_PAT.match(raw)
+        if m and m.group("field") in fields.get(m.group("root"), ()):
+            return
+        m = _STRUCT_CTOR_PAT.match(raw)
+        if m and m.group("lhs") in fields:
+            for f in fields[m.group("lhs")]:
+                st.add((m.group("lhs"), f))
+                set_loaded(st, m.group("lhs"), f, False)
+            return
+        used = [t for t in dict.fromkeys(mm.group(1) for mm in _VAR_TOKEN_PAT.finditer(raw)) if unset(st, t)]
+        call = _ASSIGN_CALL_PAT.match(raw) or _VOID_CALL_PAT.match(raw)
+        for mm in re.finditer(r"\b(?:wp::load\s*\(\s*)?var_(\w+)", raw):
+            key = ptrs.get(mm.group(1))
+            if key in stored and (*key, "loaded") in st:
+                if not (call and call.groupdict().get("lhs") is None and mm.start() == raw.find("var_")):
+                    raise fail(mm.group(1), raw)
+        if used:
+            fn = call.group("fn") if call else ""
+            plain = _COPY_ANY_PAT.match(raw)
+            element = fn in _ELEMENT_USE_FNS or fn.startswith(("atomic_", "array_atomic_", "adj_"))
+            if not (element or plain or _SLOT_REF_PAT.match(raw) or _SLOT_STORE_PAT.match(raw)):
+                raise fail(used[0], raw)
+            if fn == "where" and re.match(r".*?\(\s*!?var_(\w+)", raw).group(1) in used:
+                raise fail(used[0], raw)
+        m = _COPY_ANY_PAT.match(raw) or _ASSIGN_VOID_PAT.match(raw)
+        if m:
+            dst = m.groupdict().get("lhs") or m.groupdict().get("dst")
+            src = m.group("src")
+            if dst in fields:
+                for f in fields[dst]:
+                    (st.add if (src, f) in st else st.discard)((dst, f))
+                    set_loaded(st, dst, f, src not in fields or (src, f, "loaded") in st)
+                return
+            if dst not in ptrs:
+                bind(st, dst, unset(st, src))
+                return
+        if call:
+            args = [x.strip() for x in _split_top_level_args(call.group("args"))]
+            labels = [a[4:] if a.startswith("var_") else "" for a in args]
+            lhs, fn = call.groupdict().get("lhs"), call.group("fn")
+            if lhs is None:
+                if fn in ("store", "assign", "copy_into") and len(args) == 2 and labels[0] in ptrs:
+                    key = ptrs[labels[0]]
+                    (st.add if unset(st, labels[1]) else st.discard)(key)
+                    set_loaded(st, *key, False)
+                return
+            if lhs in fields:
+                arms = labels[1:] if fn == "where" else []
+                for f in fields[lhs]:
+                    (st.add if any((a, f) in st for a in arms) else st.discard)((lhs, f))
+                    loaded = not arms or any(a not in fields or (a, f, "loaded") in st for a in arms)
+                    set_loaded(st, lhs, f, loaded)
+                return
+            if fn in ("load", "view", "copy") and labels:
+                bind(st, lhs, unset(st, labels[0]))
+            elif fn == "where":
+                bind(st, lhs, any(unset(st, a) for a in labels[1:]))
+
+    def run(body, st, breaks: list, continues: list):
+        prev_if = None  # (condition, state before, state after) of the preceding ``if``
+        for n in body:
+            if isinstance(n, (Comment, Empty, Pragma)):
+                continue
+            if st is None:
+                return None
+            if isinstance(n, If):
+                cond = n.cond.strip()
+                for mm in _VAR_TOKEN_PAT.finditer(cond):
+                    if unset(st, mm.group(1)):
+                        raise fail(mm.group(1), n.raw_open)
+                before = st
+                if prev_if is not None and _negated(prev_if[0], cond):
+                    # ``if (c) {..} if (!c) {..}`` is Warp's if/else
+                    before = prev_if[1]
+                    after = run(n.body, set(before), breaks, continues)
+                    st = merge(after, prev_if[2])
+                    prev_if = None
+                    continue
+                after = run(n.body, set(before), breaks, continues)
+                prev_if = (cond, before, after)
+                st = merge(after, before)
+                if after is None:
+                    st = set(before)
+                continue
+            prev_if = None
+            if isinstance(n, _DoWhileZero):
+                brk: list = []
+                st = run(n.body, st, brk, continues)
+                for b in brk:
+                    st = merge(st, b)
+            elif isinstance(n, (For, While)):
+                entry = set(st)
+                while True:
+                    brk, cont = [], []
+                    out = run(n.body, set(entry), brk, cont)
+                    for c in cont:
+                        out = merge(out, c)
+                    again = entry | (out or set())
+                    if again == entry:
+                        break
+                    entry = again
+                st = entry
+                for b in brk:
+                    st = merge(st, b)
+            elif isinstance(n, WhileCondBreak):
+                if unset(st, n.cond_var):
+                    raise fail(n.cond_var, n.raw)
+                breaks.append(set(st))
+            elif isinstance(n, Break):
+                breaks.append(set(st))
+                return None
+            elif isinstance(n, Continue):
+                continues.append(set(st))
+                return None
+            elif isinstance(n, Return):
+                return None
+            elif isinstance(getattr(n, "body", None), tuple):
+                st = merge(run(n.body, set(st), breaks, continues), st)
+            elif not isinstance(n, _RawLine):
+                leaf(n.raw, st)
+        return st
+
+    run(nodes, set(), [], [])
+
+
+def _negated(a: str, b: str) -> bool:
+    def norm(c: str) -> str:
+        c = c.strip()
+        while c.startswith("(") and c.endswith(")") and ")" not in c[1:-1]:
+            c = c[1:-1].strip()
+        return c
+
+    a, b = norm(a), norm(b)
+    return b == f"!{a}" or a == f"!{b}" or b == f"!({a})"
 
 
 def _to_nodes(lines: list[str]) -> list[Node]:

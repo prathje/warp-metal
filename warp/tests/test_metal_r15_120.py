@@ -205,9 +205,9 @@ class TestMetalUpstream1200(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=240)
 
     def test_new_tile_factorizations_fail_loudly(self):
-        # tile_lu / tile_ldlt have no Metal lowering, and the Metal Cholesky
-        # always zeroes the opposite triangle, so zero_opposite=False must
-        # raise rather than differ from CPU silently. zero_opposite=True works.
+        # tile_lu / tile_ldlt have no Metal lowering and must raise.
+        # tile_cholesky_inplace matches CPU with zero_opposite=True and, since
+        # r16, with zero_opposite=False (see test_metal_r16_v4gaps).
         snippet = textwrap.dedent(
             """
             import numpy as np
@@ -245,9 +245,13 @@ class TestMetalUpstream1200(unittest.TestCase):
                 a = wp.array(M, dtype=float, device=dev)
                 out = wp.zeros((N, N), dtype=float, device=dev)
                 wp.launch_tiled(k_zero, dim=[1], inputs=[a, out], block_dim=32, device=dev)
-                res[dev] = out.numpy()
-            np.testing.assert_allclose(res["metal:0"], res["cpu"], rtol=1e-6)
-            for k in (k_keep, k_lu, k_ldlt):
+                out2 = wp.zeros((N, N), dtype=float, device=dev)
+                wp.launch_tiled(k_keep, dim=[1], inputs=[a, out2], block_dim=32, device=dev)
+                res[dev] = (out.numpy(), out2.numpy())
+            np.testing.assert_allclose(res["metal:0"][0], res["cpu"][0], rtol=1e-6)
+            np.testing.assert_allclose(res["metal:0"][1], res["cpu"][1], rtol=1e-6)
+            assert np.triu(res["cpu"][1], 1).any() and not np.triu(res["cpu"][0], 1).any()
+            for k in (k_lu, k_ldlt):
                 a = wp.array(M, dtype=float, device="metal:0")
                 out = wp.zeros((N, N), dtype=float, device="metal:0")
                 try:
