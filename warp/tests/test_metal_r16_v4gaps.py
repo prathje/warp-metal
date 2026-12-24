@@ -248,6 +248,42 @@ class TestMetalR16V4Gaps(unittest.TestCase):
             for f in (ok_every_path, ok_guarded):
                 k = wp.kernel(module="unique", enable_backward=False)(f)
                 np.testing.assert_array_equal(run(k, "metal:0"), run(k, "cpu"), err_msg=f.__name__)
+
+            # a struct loaded from an array keeps the element's array on the other path
+            @wp.kernel(module="unique", enable_backward=False)
+            def loaded(gs: wp.array[G], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = gs[i % 2]
+                if i % 3 == 0:
+                    g.v = a
+                o[i] = g.v[i]
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def loaded_ok(gs: wp.array[G], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = gs[i % 2]
+                g.k = 3
+                o[i] = g.v[i] + float(g.k)
+
+            def run_loaded(k, dev):
+                els = []
+                for scale in (10.0, 20.0):
+                    e = G()
+                    e.v = wp.array(scale * a, dtype=float, device=dev)
+                    els.append(e)
+                o = wp.zeros(n, dtype=float, device=dev)
+                wp.launch(k, dim=n, inputs=[wp.array(els, dtype=G, device=dev), wp.array(a, device=dev)], outputs=[o],
+                          device=dev)
+                return o.numpy()
+
+            run_loaded(loaded, "cpu")
+            try:
+                run_loaded(loaded, "metal:0")
+            except MetalCodegenError as e:
+                assert "before it is assigned" in str(e), e
+            else:
+                raise AssertionError("loaded: ran on Metal")
+            np.testing.assert_array_equal(run_loaded(loaded_ok, "metal:0"), run_loaded(loaded_ok, "cpu"))
             """
         )
         _run_with_metal_native(self, snippet, timeout=240)

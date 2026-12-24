@@ -2024,6 +2024,10 @@ def check_unassigned_struct_array_fields(
     tell. Fields that are never assigned are lowered exactly before this
     runs (:func:`fold_empty_struct_array_fields`, whose folded labels are
     ``empty_labels``: storing one of them leaves the target field empty).
+
+    The same holds for ``g = structs[i]; if c: g.v = a``: on the other path
+    ``g.v`` is the element's array, not ``a``. There every read is wrong, so
+    any load of the field raises while the loaded value may be in place.
     """
     from warp._src.codegen import Struct  # noqa: PLC0415
     from warp._src.codegen_metal import MetalCodegenError, _is_array_arg_type  # noqa: PLC0415
@@ -2036,8 +2040,30 @@ def check_unassigned_struct_array_fields(
         return
     kname = getattr(adj, "fun_name", "?")
     ptrs: dict[str, tuple[str, str]] = {}  # pointer label -> (struct label, field)
-    # State: keys that may be unassigned, ``(struct, field)`` or ``(array, None)``.
-    # ``None`` in place of a set marks unreachable code.
+    # Fields with an array store that reaches them (also through struct copies).
+    stored: set[tuple[str, str]] = set()
+    copies: list[tuple[str, str]] = []
+    for n in _iter_leaves(nodes):
+        m = _FIELD_PTR_PAT.match(n.raw)
+        if m and m.group("field") in fields.get(m.group("root"), ()):
+            ptrs[m.group("lhs")] = (m.group("root"), m.group("field"))
+            continue
+        for mm in re.finditer(r"\bwp::(?:store|assign|copy_into)\s*\(\s*var_(\w+)", n.raw):
+            if mm.group(1) in ptrs:
+                stored.add(ptrs[mm.group(1)])
+        m = _COPY_ANY_PAT.match(n.raw)
+        if m and m.group("lhs") in fields:
+            copies.append((m.group("lhs"), m.group("src")))
+        m = _ASSIGN_VOID_PAT.match(n.raw)
+        if m and m.group("dst") in fields:
+            copies.append((m.group("dst"), m.group("src")))
+    size = -1
+    while size != len(stored):
+        size = len(stored)
+        stored |= {(dst, f) for dst, src in copies for f in fields[dst] if (src, f) in stored}
+    # State: ``(struct, field)`` / ``(array, None)`` that may be unassigned, and
+    # ``(struct, field, "loaded")`` that may still hold the array the struct was
+    # loaded with (only a conflict for ``stored`` fields). ``None`` in place of a set marks unreachable code.
 
     def merge(a, b):
         if a is None or b is None:
@@ -2047,13 +2073,16 @@ def check_unassigned_struct_array_fields(
     def fail(label: str, raw: str) -> Exception:
         return MetalCodegenError(
             f"Kernel {kname!r}: an array field of a struct local can be read before it is assigned, or on a path "
-            f"that does not assign it (line: {raw.strip()}). Metal binds such a field to its array for the whole "
-            "kernel and cannot report it as empty there. Assign the field on every path before the read, or keep "
-            "the condition in a separate variable"
+            f"that does not assign it (line: {raw.strip()}). Metal binds such a field to the assigned array for the "
+            "whole kernel, so the read would not see its earlier value (an empty array, or the array the struct "
+            "was loaded with). Assign the field on every path before the read"
         )
 
     def unset(st: set, label: str) -> bool:
         return label in empty_labels or (label, None) in st or (label in ptrs and ptrs[label] in st)
+
+    def set_loaded(st: set, label: str, f: str, loaded: bool) -> None:
+        (st.add if loaded else st.discard)((label, f, "loaded"))
 
     def bind(st: set, label: str, empty: bool) -> None:
         (st.add if empty else st.discard)((label, None))
@@ -2061,14 +2090,20 @@ def check_unassigned_struct_array_fields(
     def leaf(raw: str, st: set) -> None:
         m = _FIELD_PTR_PAT.match(raw)
         if m and m.group("field") in fields.get(m.group("root"), ()):
-            ptrs[m.group("lhs")] = (m.group("root"), m.group("field"))
             return
         m = _STRUCT_CTOR_PAT.match(raw)
         if m and m.group("lhs") in fields:
-            st.update((m.group("lhs"), f) for f in fields[m.group("lhs")])
+            for f in fields[m.group("lhs")]:
+                st.add((m.group("lhs"), f))
+                set_loaded(st, m.group("lhs"), f, False)
             return
         used = [t for t in dict.fromkeys(mm.group(1) for mm in _VAR_TOKEN_PAT.finditer(raw)) if unset(st, t)]
         call = _ASSIGN_CALL_PAT.match(raw) or _VOID_CALL_PAT.match(raw)
+        for mm in re.finditer(r"\b(?:wp::load\s*\(\s*)?var_(\w+)", raw):
+            key = ptrs.get(mm.group(1))
+            if key in stored and (*key, "loaded") in st:
+                if not (call and call.groupdict().get("lhs") is None and mm.start() == raw.find("var_")):
+                    raise fail(mm.group(1), raw)
         if used:
             fn = call.group("fn") if call else ""
             plain = _COPY_ANY_PAT.match(raw)
@@ -2084,6 +2119,7 @@ def check_unassigned_struct_array_fields(
             if dst in fields:
                 for f in fields[dst]:
                     (st.add if (src, f) in st else st.discard)((dst, f))
+                    set_loaded(st, dst, f, src not in fields or (src, f, "loaded") in st)
                 return
             if dst not in ptrs:
                 bind(st, dst, unset(st, src))
@@ -2096,11 +2132,14 @@ def check_unassigned_struct_array_fields(
                 if fn in ("store", "assign", "copy_into") and len(args) == 2 and labels[0] in ptrs:
                     key = ptrs[labels[0]]
                     (st.add if unset(st, labels[1]) else st.discard)(key)
+                    set_loaded(st, *key, False)
                 return
             if lhs in fields:
                 arms = labels[1:] if fn == "where" else []
                 for f in fields[lhs]:
                     (st.add if any((a, f) in st for a in arms) else st.discard)((lhs, f))
+                    loaded = not arms or any(a not in fields or (a, f, "loaded") in st for a in arms)
+                    set_loaded(st, lhs, f, loaded)
                 return
             if fn in ("load", "view", "copy") and labels:
                 bind(st, lhs, unset(st, labels[0]))
