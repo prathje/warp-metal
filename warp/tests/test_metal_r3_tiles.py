@@ -1121,7 +1121,7 @@ class TestMetalR3Tiles(unittest.TestCase):
             raises(lambda: wp.launch(from_host_ptr, dim=4, inputs=[buf.ptr, wp.zeros(4, dtype=float, device=d)],
                                      device=d), MetalCodegenError, "device address")
 
-            # A struct-field array handed to a native snippet.
+            # A struct-field array handed to a native snippet works.
             @wp.func_native("((float*)arr.data)[i] += 1.0f;")
             def inc(arr: wp.array[wp.float32], i: int): ...
 
@@ -1135,7 +1135,8 @@ class TestMetalR3Tiles(unittest.TestCase):
 
             st = S()
             st.arr = wp.zeros(4, dtype=float, device=d)
-            raises(lambda: wp.launch(via_struct, dim=4, inputs=[st], device=d), MetalCodegenError, "kernel array")
+            wp.launch(via_struct, dim=4, inputs=[st], device=d)  # (r16) bound like a kernel array
+            np.testing.assert_array_equal(st.arr.numpy(), 1.0)
 
             # A staged (strided) argument handed to a native snippet.
             @wp.kernel

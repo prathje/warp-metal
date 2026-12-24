@@ -1013,6 +1013,12 @@ def _bsr_try_native_compress_inplace(src: BsrMatrix, prune_numerical_zeros: bool
             f"got {type_repr(src.scalar_type)}"
         )
 
+    if getattr(src.device, "is_metal", False):
+        from warp._src.metal_sparse import bsr_compress_metal  # noqa: PLC0415
+
+        bsr_compress_metal(src, src.scalar_values if prune_numerical_zeros else None, compact, src.scalar_values)
+        return None
+
     from warp._src.context import runtime  # noqa: PLC0415
 
     try:
@@ -1074,6 +1080,12 @@ def _bsr_try_native_compress_indices_inplace(
         scalar_size = 0
         zero_value_mask = 0
         values_to_prune = None
+
+    if getattr(src.device, "is_metal", False):
+        from warp._src.metal_sparse import bsr_compress_metal  # noqa: PLC0415
+
+        bsr_compress_metal(src, values_to_prune, compact, None)
+        return None
 
     from warp._src.context import runtime  # noqa: PLC0415
 
@@ -2148,6 +2160,11 @@ def bsr_compress(
     )
     if native_error is not None:
         raise RuntimeError(f"bsr_compress(..., inplace=False) {native_error}")
+
+    if getattr(src.device, "is_metal", False) and src.device.is_capturing:
+        # The recorded launches keep reading these after this function returns.
+        graph = wp._src.context.runtime._metal_capture_graph
+        graph._metal_retain.extend((old_offsets, old_row_counts, old_columns, old_values))
 
     if compact:
         _bsr_set_compact_row_counts(src)

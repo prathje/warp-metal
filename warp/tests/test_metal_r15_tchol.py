@@ -57,7 +57,9 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         self.assertEqual(g.private_aggregates(tg), (124, 124))
         self.assertFalse(g.needs_guard(tg))
         # Warp's matrix structs are not counted (Kamino's wp_mat66 kernels stay as they are)
-        mat = "struct wp_mat6x6_float { float c[36]; };\nvoid f() {\n    wp_mat6x6_float a;\n    wp_mat6x6_float b;\n}\n"
+        mat = (
+            "struct wp_mat6x6_float { float c[36]; };\nvoid f() {\n    wp_mat6x6_float a;\n    wp_mat6x6_float b;\n}\n"
+        )
         self.assertFalse(g.needs_guard(mat))
         # a single 33-float array is enough (stale constant-offset loads)
         self.assertTrue(g.needs_guard("void f() {\n    float b[33];\n}\n"))
@@ -75,7 +77,8 @@ class TestMetalUnrollGuardRule(unittest.TestCase):
         self.assertEqual(out.count("const int __wp_oz = __wp_opaque_zero();"), 2)
         # functions with a hand-written #pragma unroll are left as written
         hand = src.replace("    T a;\n", "    T a;\n#pragma unroll\n    for (int i = 0; i < 4; ++i) x[i] = 0;\n")
-        self.assertNotIn("x[0] = a.c[(3) + __wp_oz]", g.opaque_indices(hand))
+        # (r16) its arrays of more than 32 elements are guarded all the same
+        self.assertIn("x[0] = a.c[(3) + __wp_oz]", g.opaque_indices(hand))
         self.assertTrue(g.needs_guard("void f() {\n    float b[40];\n    float c[16][2];\n    float d[8];\n}\n"))
 
     def test_rewrite_declarations_nesting_members(self):
