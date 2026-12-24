@@ -5,7 +5,7 @@
 
 - array fields of a struct local that are never assigned (empty arrays), next
   to array fields of the same struct that are assigned (``Geom.vert`` of a
-  mesh geom vs. a flex element);
+  mesh geom vs. a flex element), and fields assigned only on some paths;
 - ``wp.cast`` (bit reinterpretation);
 - ``wp.tile_load_indexed`` of vec elements;
 - ``wp.tile_reduce(fn, wp.tile(struct))`` in a block that runs as one thread;
@@ -116,6 +116,137 @@ class TestMetalR16V4Gaps(unittest.TestCase):
                     res[dev] = out.numpy()
                 assert np.abs(res["cpu"]).max() > 0.1
                 np.testing.assert_allclose(res["metal:0"], res["cpu"], rtol=1e-6, atol=1e-6, err_msg=kern.key)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=240)
+
+    def test_struct_array_field_read_before_assignment(self):
+        # A field that is unassigned on some path is empty there on CPU; Metal
+        # binds it to one array for the whole kernel. Uses that can tell must
+        # raise; uses that cannot must match CPU.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            from warp._src.codegen_metal import MetalCodegenError
+
+            @wp.struct
+            class G:
+                k: int
+                v: wp.array[float]
+                w: wp.array[float]
+
+            @wp.func
+            def size(g: G) -> float:
+                return float(g.v.shape[0]) + 1000.0 * float(g.w.shape[0])
+
+            @wp.func
+            def partial(c: int, a: wp.array[float]) -> G:
+                g = G()
+                if c == 1:
+                    return g
+                g.v = a
+                return g
+
+            def one_branch(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                if s[i] == 1:
+                    g.v = a
+                o[i] = size(g)
+
+            def after_use(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                x = float(g.v.shape[0])
+                g.v = a
+                o[i] = x + 100.0 * float(g.v.shape[0])
+
+            def in_loop(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                x = float(0.0)
+                for _j in range(s[i] + 2):
+                    x = x * 10.0 + float(g.v.shape[0])
+                    g.v = a
+                o[i] = x
+
+            def early_return(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                o[i] = size(partial(s[i], a))
+
+            def truth(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                if s[i] == 1:
+                    g.v = a
+                if g.v:
+                    o[i] = 1.0
+
+            def phi(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                h = G()
+                if s[i] == 1:
+                    g.v = a
+                h.v = a
+                if i % 3 == 0:
+                    q = g.v
+                else:
+                    q = h.v
+                o[i] = float(q.shape[0])
+
+            def from_empty(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                q = G()
+                g.v = a
+                if s[i] == 1:
+                    g.v = q.v
+                o[i] = float(g.v.shape[0])
+
+            def ok_every_path(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                if s[i] == 1:
+                    g.v = a
+                    g.k = 1
+                elif i % 3 == 0:
+                    g.v = a
+                    g.k = 2
+                else:
+                    g.v = a
+                o[i] = size(g) + g.v[i] + float(g.k)
+
+            def ok_guarded(s: wp.array[int], a: wp.array[float], o: wp.array[float]):
+                i = wp.tid()
+                g = G()
+                if s[i] == 1:
+                    g.v = a
+                    g.k = 1
+                if g.k == 1:
+                    o[i] = g.v[i]
+
+            n = 12
+            sel = (np.arange(n) % 2).astype(np.int32)
+            a = np.random.default_rng(0).normal(size=n).astype(np.float32)
+
+            def run(k, dev):
+                o = wp.zeros(n, dtype=float, device=dev)
+                wp.launch(k, dim=n, inputs=[wp.array(sel, device=dev), wp.array(a, device=dev)], outputs=[o], device=dev)
+                return o.numpy()
+
+            for f in (one_branch, after_use, in_loop, early_return, truth, phi, from_empty):
+                k = wp.kernel(module="unique", enable_backward=False)(f)
+                run(k, "cpu")
+                try:
+                    run(k, "metal:0")
+                except MetalCodegenError as e:
+                    assert "before it is assigned" in str(e), (f.__name__, e)
+                else:
+                    raise AssertionError(f"{f.__name__}: ran on Metal")
+            for f in (ok_every_path, ok_guarded):
+                k = wp.kernel(module="unique", enable_backward=False)(f)
+                np.testing.assert_array_equal(run(k, "metal:0"), run(k, "cpu"), err_msg=f.__name__)
             """
         )
         _run_with_metal_native(self, snippet, timeout=240)

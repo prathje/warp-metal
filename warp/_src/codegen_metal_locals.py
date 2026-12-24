@@ -39,11 +39,19 @@ import re
 from dataclasses import dataclass
 
 from warp._src.codegen_metal_ast import (
+    Break,
     Comment,
+    Continue,
     Empty,
+    For,
+    If,
     MetalASTParseError,
     Node,
     Pragma,
+    Return,
+    While,
+    WhileCondBreak,
+    _DoWhileZero,
     _RawLine,
     _split_top_level_args,
     parse,
@@ -1994,6 +2002,187 @@ def check_struct_copy_field_stores(nodes: list[Node], adj, struct_locals: dict[s
                     "locals by alias and cannot keep the two apart. Assign the field before copying, or use "
                     "separate struct locals"
                 )
+
+
+# Uses of an array local that read an element. On an empty array they are out
+# of bounds natively, so a valid program only reaches them once the array is
+# assigned, and the alias the view fold picks is then the right one. Every
+# other use (shape, len, truth test, a native call) sees the emptiness.
+_ELEMENT_USE_FNS = frozenset(("address", "index", "view", "array_store", "load", "copy", "assign", "store", "where"))
+
+
+def check_unassigned_struct_array_fields(
+    nodes: list[Node], adj, struct_locals: dict[str, object], empty_labels: set[str]
+) -> None:
+    """Reject reads that can see a struct local's array field before (or without) its assignment.
+
+    ``g = G()`` leaves array fields empty; ``if c: g.v = a`` or a later
+    ``g.v = a`` fills them. The view fold binds ``g.v`` to ``a`` for the
+    whole kernel, so ``g.v.shape`` would report ``a``'s shape on the paths
+    where the field is still empty (0 natively). A forward walk tracks which
+    fields may be unassigned at each statement and raises where a use can
+    tell. Fields that are never assigned are lowered exactly before this
+    runs (:func:`fold_empty_struct_array_fields`, whose folded labels are
+    ``empty_labels``: storing one of them leaves the target field empty).
+    """
+    from warp._src.codegen import Struct  # noqa: PLC0415
+    from warp._src.codegen_metal import MetalCodegenError, _is_array_arg_type  # noqa: PLC0415
+
+    types: dict[str, object] = {str(v.label): v.type for v in adj.variables if isinstance(v.type, Struct)}
+    types.update({k: v for k, v in struct_locals.items() if isinstance(v, Struct)})
+    fields = {lbl: {f for f, v in st.vars.items() if _is_array_arg_type(v.type)} for lbl, st in types.items()}
+    fields = {lbl: fs for lbl, fs in fields.items() if fs}
+    if not fields:
+        return
+    kname = getattr(adj, "fun_name", "?")
+    ptrs: dict[str, tuple[str, str]] = {}  # pointer label -> (struct label, field)
+    # State: keys that may be unassigned, ``(struct, field)`` or ``(array, None)``.
+    # ``None`` in place of a set marks unreachable code.
+
+    def merge(a, b):
+        if a is None or b is None:
+            return b if a is None else a
+        return a | b
+
+    def fail(label: str, raw: str) -> Exception:
+        return MetalCodegenError(
+            f"Kernel {kname!r}: an array field of a struct local can be read before it is assigned, or on a path "
+            f"that does not assign it (line: {raw.strip()}). Metal binds such a field to its array for the whole "
+            "kernel and cannot report it as empty there. Assign the field on every path before the read, or keep "
+            "the condition in a separate variable"
+        )
+
+    def unset(st: set, label: str) -> bool:
+        return label in empty_labels or (label, None) in st or (label in ptrs and ptrs[label] in st)
+
+    def bind(st: set, label: str, empty: bool) -> None:
+        (st.add if empty else st.discard)((label, None))
+
+    def leaf(raw: str, st: set) -> None:
+        m = _FIELD_PTR_PAT.match(raw)
+        if m and m.group("field") in fields.get(m.group("root"), ()):
+            ptrs[m.group("lhs")] = (m.group("root"), m.group("field"))
+            return
+        m = _STRUCT_CTOR_PAT.match(raw)
+        if m and m.group("lhs") in fields:
+            st.update((m.group("lhs"), f) for f in fields[m.group("lhs")])
+            return
+        used = [t for t in dict.fromkeys(mm.group(1) for mm in _VAR_TOKEN_PAT.finditer(raw)) if unset(st, t)]
+        call = _ASSIGN_CALL_PAT.match(raw) or _VOID_CALL_PAT.match(raw)
+        if used:
+            fn = call.group("fn") if call else ""
+            plain = _COPY_ANY_PAT.match(raw)
+            element = fn in _ELEMENT_USE_FNS or fn.startswith(("atomic_", "array_atomic_", "adj_"))
+            if not (element or plain or _SLOT_REF_PAT.match(raw) or _SLOT_STORE_PAT.match(raw)):
+                raise fail(used[0], raw)
+            if fn == "where" and re.match(r".*?\(\s*!?var_(\w+)", raw).group(1) in used:
+                raise fail(used[0], raw)
+        m = _COPY_ANY_PAT.match(raw) or _ASSIGN_VOID_PAT.match(raw)
+        if m:
+            dst = m.groupdict().get("lhs") or m.groupdict().get("dst")
+            src = m.group("src")
+            if dst in fields:
+                for f in fields[dst]:
+                    (st.add if (src, f) in st else st.discard)((dst, f))
+                return
+            if dst not in ptrs:
+                bind(st, dst, unset(st, src))
+                return
+        if call:
+            args = [x.strip() for x in _split_top_level_args(call.group("args"))]
+            labels = [a[4:] if a.startswith("var_") else "" for a in args]
+            lhs, fn = call.groupdict().get("lhs"), call.group("fn")
+            if lhs is None:
+                if fn in ("store", "assign", "copy_into") and len(args) == 2 and labels[0] in ptrs:
+                    key = ptrs[labels[0]]
+                    (st.add if unset(st, labels[1]) else st.discard)(key)
+                return
+            if lhs in fields:
+                arms = labels[1:] if fn == "where" else []
+                for f in fields[lhs]:
+                    (st.add if any((a, f) in st for a in arms) else st.discard)((lhs, f))
+                return
+            if fn in ("load", "view", "copy") and labels:
+                bind(st, lhs, unset(st, labels[0]))
+            elif fn == "where":
+                bind(st, lhs, any(unset(st, a) for a in labels[1:]))
+
+    def run(body, st, breaks: list, continues: list):
+        prev_if = None  # (condition, state before, state after) of the preceding ``if``
+        for n in body:
+            if isinstance(n, (Comment, Empty, Pragma)):
+                continue
+            if st is None:
+                return None
+            if isinstance(n, If):
+                cond = n.cond.strip()
+                for mm in _VAR_TOKEN_PAT.finditer(cond):
+                    if unset(st, mm.group(1)):
+                        raise fail(mm.group(1), n.raw_open)
+                before = st
+                if prev_if is not None and _negated(prev_if[0], cond):
+                    # ``if (c) {..} if (!c) {..}`` is Warp's if/else
+                    before = prev_if[1]
+                    after = run(n.body, set(before), breaks, continues)
+                    st = merge(after, prev_if[2])
+                    prev_if = None
+                    continue
+                after = run(n.body, set(before), breaks, continues)
+                prev_if = (cond, before, after)
+                st = merge(after, before)
+                if after is None:
+                    st = set(before)
+                continue
+            prev_if = None
+            if isinstance(n, _DoWhileZero):
+                brk: list = []
+                st = run(n.body, st, brk, continues)
+                for b in brk:
+                    st = merge(st, b)
+            elif isinstance(n, (For, While)):
+                entry = set(st)
+                while True:
+                    brk, cont = [], []
+                    out = run(n.body, set(entry), brk, cont)
+                    for c in cont:
+                        out = merge(out, c)
+                    again = entry | (out or set())
+                    if again == entry:
+                        break
+                    entry = again
+                st = entry
+                for b in brk:
+                    st = merge(st, b)
+            elif isinstance(n, WhileCondBreak):
+                if unset(st, n.cond_var):
+                    raise fail(n.cond_var, n.raw)
+                breaks.append(set(st))
+            elif isinstance(n, Break):
+                breaks.append(set(st))
+                return None
+            elif isinstance(n, Continue):
+                continues.append(set(st))
+                return None
+            elif isinstance(n, Return):
+                return None
+            elif isinstance(getattr(n, "body", None), tuple):
+                st = merge(run(n.body, set(st), breaks, continues), st)
+            elif not isinstance(n, _RawLine):
+                leaf(n.raw, st)
+        return st
+
+    run(nodes, set(), [], [])
+
+
+def _negated(a: str, b: str) -> bool:
+    def norm(c: str) -> str:
+        c = c.strip()
+        while c.startswith("(") and c.endswith(")") and ")" not in c[1:-1]:
+            c = c[1:-1].strip()
+        return c
+
+    a, b = norm(a), norm(b)
+    return b == f"!{a}" or a == f"!{b}" or b == f"!({a})"
 
 
 def _to_nodes(lines: list[str]) -> list[Node]:
