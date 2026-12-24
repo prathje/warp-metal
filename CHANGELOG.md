@@ -8,7 +8,8 @@
 
 - Support `double` variables in `@wp.func_native` snippets on Metal devices. They are computed in exact emulated
   binary64, bit-identical to the snippet's CPU branch; math functions without an exact emulation raise a
-  `MetalCodegenError`.
+  `MetalCodegenError`. Snippets with an unsuffixed literal that `float` cannot represent (`x * 0.1`) are computed the
+  same way instead of silently rounding the literal; write `0.1f` to keep `float` speed.
 - Support `long long` and the `__builtin_ctz`/`clz`/`popcount`/`ffs` families in `@wp.func_native` snippets on Metal
   devices.
 - Support `wp.eig3()` on `mat33d` values on Metal devices under `warp.config.metal_fp64 = "emulate"`, bit-identical

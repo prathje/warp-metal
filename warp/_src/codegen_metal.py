@@ -17482,15 +17482,28 @@ def _native_active_code(body: str) -> str:
     return "\n".join(out)
 
 
+def _native_literal_value(text: str) -> float:
+    return float.fromhex(text) if text[:2].lower() == "0x" else float(text)
+
+
+def _native_has_inexact_literal(code: str) -> bool:
+    """Whether ``code`` has an unsuffixed floating literal that MSL's ``float`` would round."""
+    import ctypes  # noqa: PLC0415
+
+    values = (_native_literal_value(m.group(0)) for m in _NATIVE_DOUBLE_LIT_PAT.finditer(code))
+    return any(ctypes.c_float(v).value != v for v in values)
+
+
 def _native_lower_double(body: str, key: str, f64_signature: bool = False) -> str:
     """Lower ``double`` arithmetic in a snippet to exact emulated binary64
     (see ``_NATIVE_F64_MSL``); a snippet whose Metal branch has no ``double``
     is returned unchanged, unless its signature has emulated ``float64``
-    values (``f64_signature``)."""
-    if not f64_signature and not _NATIVE_DOUBLE_PAT.search(body):
+    values (``f64_signature``) or it has an unsuffixed literal ``float``
+    cannot hold (``x * 0.1`` is a double product in C++)."""
+    if not (f64_signature or _NATIVE_DOUBLE_PAT.search(body) or _native_has_inexact_literal(body)):
         return body
     active = _native_active_code(body)
-    if not f64_signature and not _NATIVE_DOUBLE_PAT.search(active):
+    if not (f64_signature or _NATIVE_DOUBLE_PAT.search(active) or _native_has_inexact_literal(active)):
         return body
     if re.search(r"\blong\s+double\b", active):
         raise MetalCodegenError(f"@wp.func_native {key!r}: 'long double' is not supported on Metal")
@@ -17524,8 +17537,7 @@ def _native_lower_double(body: str, key: str, f64_signature: bool = False) -> st
     def literal(m: re.Match[str]) -> str:
         import struct  # noqa: PLC0415
 
-        text = m.group(0)
-        value = float.fromhex(text) if text[:2].lower() == "0x" else float(text)
+        value = _native_literal_value(m.group(0))
         return f"{_NATIVE_F64_TYPE}_lit(0x{struct.unpack('<Q', struct.pack('<d', value))[0]:016x}UL)"
 
     active = _NATIVE_DOUBLE_LIT_PAT.sub(literal, active)

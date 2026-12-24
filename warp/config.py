@@ -461,8 +461,12 @@ This setting governs ``float64`` *data*. ``double`` variables local to a
 mode, because a snippet uses them on purpose. ``+ - * /``, comparisons,
 conversions, ``sqrt``, ``fabs``, ``floor``, ``ceil``, ``trunc``, and ``fma``
 are bit-exact with a CPU run; other math functions of ``double`` in a snippet
-raise at code generation. In a snippet that never says ``double``, unsuffixed
-literals such as ``0.5`` are ``float`` on Metal.
+raise at code generation. The same holds for a snippet that has an unsuffixed
+literal ``float`` cannot represent (``x * 0.1`` is a ``double`` product in C++;
+write ``0.1f`` for speed) or, under ``"emulate"``, ``float64`` parameters. In
+any other snippet, unsuffixed literals such as ``0.5`` are ``float`` on Metal,
+which can change the last bit of a longer expression. ``float`` arithmetic
+flushes subnormal values to zero on Apple GPUs, also inside snippets.
 
 Setting :data:`metal_demote_fp64` to ``True`` is equivalent to ``"demote"``
 and is kept for backward compatibility.

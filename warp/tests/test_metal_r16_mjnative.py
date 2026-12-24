@@ -90,6 +90,18 @@ class TestMetalNativeDoubleRules(unittest.TestCase):
         ):
             self.assertEqual(_native_lower_double(body, "f"), body)
 
+    def test_inexact_literal_is_double(self):
+        from warp._src.codegen_metal import _native_lower_double  # noqa: PLC0415
+
+        for body in ("return x * 0.1;", "float k = 1e-6; return x > k;", "return x < 1e300;"):
+            self.assertIn("wp_native_f64_lit(", _native_lower_double(body, "f"))
+        for body in (
+            "return x * 0.1f + 0.5 - 2.;",
+            "// 0.1\nreturn x;",
+            "#ifdef __CUDACC__\nreturn 0.1;\n#endif\nreturn x;",
+        ):
+            self.assertEqual(_native_lower_double(body, "f"), body)
+
     def test_literals(self):
         from warp._src.codegen_metal import _native_lower_double  # noqa: PLC0415
 
@@ -389,6 +401,31 @@ class TestMetalNativeDouble(unittest.TestCase):
                 raise AssertionError("fp32 sin of a double")
             except MetalCodegenError:
                 pass
+            '''
+        )
+        _run_with_metal_native(self, body)
+
+    def test_inexact_literal_matches_cpu(self):
+        # ``x * 0.1`` is a double product even if the snippet never says ``double``.
+        body = textwrap.dedent(
+            '''
+            import numpy as np
+
+            @wp.func_native("constexpr float k = 0.7; return x > 0.1 ? x * 0.1 + k : x / 3e-7;")
+            def f(x: float) -> float: ...
+
+            @wp.kernel
+            def k(x: wp.array[float], o: wp.array[float]):
+                o[wp.tid()] = f(x[wp.tid()])
+
+            x = np.random.default_rng(6).normal(size=4096).astype(np.float32)
+            x[0] = 0.1  # above the double 0.1, equal to 0.1f
+            res = []
+            for d in ("cpu", "metal:0"):
+                o = wp.zeros(4096, dtype=float, device=d)
+                wp.launch(k, dim=4096, inputs=[wp.array(x, dtype=float, device=d)], outputs=[o], device=d)
+                res.append(o.numpy().view(np.uint32))
+            np.testing.assert_array_equal(*res)
             '''
         )
         _run_with_metal_native(self, body)
