@@ -37,7 +37,14 @@ normally. Two shapes, both reproduced in plain MSL without Warp
    A Warp kernel with ``wp.zeros(shape=33)`` local array hits it, and so did
    ``tile_extract`` from a 30x30 tile once its loops were kept rolled.
 
-Both go away when no access to the array has a compile-time constant index.
+3. The same stale load in a copy. After a run-time loop has read a struct with
+   an array, using the struct as a whole (``Q r = q;``, a by-value argument, a
+   return value) gives zeros: a plain copy and vector-wide loads
+   (``((thread float4*)b)[0]``) from 17 floats on, an inlined call from 33 on.
+   Warp's tile kernels did this: ``wp.tile_store`` of a tile that a run-time
+   loop had read stored zeros.
+
+All go away when no access to the array has a compile-time constant offset.
 For sources holding such an array :func:`guard` therefore indexes every
 subscript of every private array / array-holding struct of 128 bytes or more
 through an opaque zero (``x.c[(i) + __wp_oz]``, ``__wp_oz`` loaded once per
@@ -47,8 +54,10 @@ wrong by default, 0 of 600 with the transform; the Warp tile sweeps
 
 An array that decays to a pointer (helper arguments, aliases, pointer
 arithmetic) carries the opaque offset along, ``(b + __wp_oz)``; accesses that
-cannot be followed (``&b``, references of deduced type, macros or member
-functions that index the array) raise ``MetalCodegenError``. Warp's own vector /
+cannot be followed (``&b``, array references of deduced type, macros or member
+functions that index or declare the array) raise ``MetalCodegenError``. A struct
+used as a whole is handed on as ``__wp_opaque_ref(q, __wp_oz)``, a reference
+offset by the opaque zero in bytes. Warp's own vector /
 matrix structs are read through by-value helpers, which compile correctly, so
 only direct subscripts of them outside those helpers are rewritten.
 
@@ -124,8 +133,14 @@ _SCALAR_BYTES = {
     "int64_t": 8,
     "uint64_t": 8,
     "double": 8,
+    "size_t": 8,
+    "ptrdiff_t": 8,
+    "unsigned": 4,
 }
-_NATIVE_VEC = re.compile(r"(float|int|uint|half|short|ushort|char|uchar|bool|long|ulong)([234])(?:x([234]))?$")
+_NATIVE_VEC = re.compile(
+    r"(?:packed_)?(float|int|uint|half|short|ushort|char|uchar|bool|long|ulong)([234])(?:x([234]))?$"
+)
+_VEC_TEMPLATE = re.compile(r"^(?:metal\s*::\s*)?(?:vec|packed_vec)\s*<\s*(\w+)\s*,\s*([234])\s*>$")
 
 
 def _mode() -> str:
@@ -210,19 +225,28 @@ def needs_guard(source: str) -> bool:
     types = _Types(clean)
     big = types.aggregates(GUARD_MIN_AGGREGATE_BYTES)
     math = types.large_math()
+    copied = types.copied()
+    if any(types.size(typ) * types.count(dims) >= GUARD_MIN_AGGREGATE_BYTES for _a, _n, typ, dims in types.inline_vars):
+        return True
+    for m in re.finditer(r"(?m)^[ \t]*#[ \t]*define[ \t]+\w+(?:\([^)]*\))?((?:[^\n]*\\\n)*[^\n]*)", clean):
+        text = m.group(1).replace("\\", " ").strip().rstrip(";") + ";"
+        if any(types.size(t) * types.count(d) >= _HAND_UNROLL_MIN_BYTES for t, d in _body_arrays(types, text).values()):
+            return True
     for func, _params, open_at, close_at in _functions(clean):
         body = clean[open_at + 1 : close_at]
         if _struct_vars(big, body):
+            return True
+        if _stale_copies(types, copied, "" if _WARP_HELPER.match(func) else body):
             return True
         for name in _struct_vars([] if _WARP_HELPER.match(func) else math, body):
             if re.search(rf"(?<![\w.>]){name}\s*\.\s*\w+\s*\[", body):
                 return True
         if any(types.size(t) >= GUARD_MIN_AGGREGATE_BYTES for t in _std_arrays(body).values()):
             return True
-        if any(
-            types.size(t) * types.count(dims) >= GUARD_MIN_AGGREGATE_BYTES
-            for t, dims in _body_arrays(types, body).values()
-        ):
+        arrays = _body_arrays(types, body)
+        if any(types.size(t) * types.count(dims) >= GUARD_MIN_AGGREGATE_BYTES for t, dims in arrays.values()):
+            return True
+        if _wide_casts(types, body, arrays):
             return True
     return False
 
@@ -316,6 +340,11 @@ def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
 OPAQUE_ZERO = "__wp_oz"
 _OPAQUE_HELPER = (
     "static inline __attribute__((always_inline)) int __wp_opaque_zero() {\n    volatile int z = 0;\n    return z;\n}\n"
+)
+_REF_HELPER = "".join(
+    f"template <typename T>\nstatic inline __attribute__((always_inline)) {q}thread T& __wp_opaque_ref({q}thread T& x, int z) {{\n"
+    f"    return *({q}thread T*)(({q}thread uchar*)(&x) + z);\n}}\n"
+    for q in ("", "const ")
 )
 _HAND_UNROLL = re.compile(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+unroll\b")
 # Floating-point pragmas at the start of a function body (they must open the
@@ -465,10 +494,19 @@ def _function_bodies(source: str) -> list[tuple[int, int, int]]:
 # (32 floats, not affected by the stale-load bug) stay in registers as the
 # author intended; larger ones are guarded like everywhere else.
 _HAND_UNROLL_MIN_BYTES = 132
+# A struct copy reads stale values from 17 32-bit elements on (vector loads at
+# constant offsets), scalar loads only from 33 on.
+_COPY_MIN_BYTES = 68
 # Array sizes that cannot be resolved (template parameter, unknown macro).
 _UNKNOWN_COUNT = 1 << 16
 
-_STRUCT_HEAD = re.compile(r"\bstruct\s+(\w+)\s*(?::[^;{(]*)?\{")
+_STRUCT_HEAD = re.compile(r"\b(?:struct|class|union)\s+(\w+)\s*(?::[^;{(]*)?\{")
+# ``typedef T X[N];`` / ``using X = T[N];`` (also ``template <..> using``).
+_ALIAS = re.compile(
+    r"\btypedef\s+(?P<t1>[A-Za-z_][\w:]*(?:\s*<[^<>;{}]*>)?(?:\s+int)?)\s+(?P<n1>\w+)\s*(?P<d1>(?:\[[^\[\]]*\]\s*)*);"
+    r"|\busing\s+(?P<n2>\w+)\s*=\s*(?P<t2>[A-Za-z_][\w:]*(?:\s*<[^<>;{}]*>)?(?:\s+int)?)\s*(?P<d2>(?:\[[^\[\]]*\]\s*)*);"
+)
+_NAMESPACE = re.compile(r"\bnamespace\b[^;{}()]*\{")
 _STD_ARRAY = re.compile(r"^(?:metal::)?array\s*<\s*(.+?)\s*,\s*([^,<>]+)>$")
 _CONST_DEF = re.compile(
     r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+([^\n]+)$"
@@ -503,12 +541,23 @@ def _refuse(what: str):
 
 
 def _strip_comments(text: str) -> str:
-    """``text`` with comments blanked out (same length and offsets)."""
+    """``text`` with comments blanked out and a few spellings the patterns below
+    do not know replaced (same length and offsets)."""
 
     def blank(m: re.Match[str]) -> str:
         return re.sub(r"[^\n]", " ", m.group(0))
 
-    return re.sub(r"//[^\n]*|/\*.*?\*/", blank, text, flags=re.DOTALL) if "//" in text or "/*" in text else text
+    if "//" in text or "/*" in text:
+        text = re.sub(r"//[^\n]*|/\*.*?\*/", blank, text, flags=re.DOTALL)
+    if "unsigned" in text:
+        text = re.sub(r"\bunsigned\s+(?:int|char|short|long)\b", _unsigned, text)
+    if "switch" in text:  # a declaration may follow a label
+        text = re.sub(r"\b(?:default|case\s+(?:\w|::)+)\s*:(?!:)", lambda m: m.group(0)[:-1] + ";", text)
+    return text
+
+
+def _unsigned(m: re.Match[str]) -> str:
+    return ("u" + m.group(0).split()[-1]).ljust(len(m.group(0)))
 
 
 def _split_top(text: str) -> list[str]:
@@ -546,7 +595,30 @@ class _Types:
             end = _match_brace(source, m.end() - 1)
             if end > 0 and m.group(1) not in self.structs:
                 self.structs[m.group(1)] = self._parse_struct(source[m.end() : end])
+        self.aliases: dict[str, tuple[str, str]] = {}
+        for m in _ALIAS.finditer(source):
+            name, typ, dims = (m.group(k + ("1" if m.group("n1") else "2")) for k in "ntd")
+            if name != typ and name not in self.structs:
+                self.aliases[name] = (typ, dims.strip())
         self._sizes: dict[str, int] = {}
+        # Variables declared together with their struct (``struct { .. } q;``).
+        self.inline_vars: list[tuple[int, str, str, str]] = []  # offset, name, type, dims
+        for m in re.finditer(r"\b(?:struct|class|union)\s*(\w*)\s*\{", source):
+            end = _match_brace(source, m.end() - 1)
+            after = re.match(r"[ \t\n]*([A-Za-z_][^;(){}]*);", source[end + 1 :]) if end > 0 else None
+            if after is None:
+                continue
+            name = m.group(1) or f"__wp_anonymous_{m.start()}"
+            self.structs.setdefault(name, self._parse_struct(source[m.end() : end]))
+            typedef = re.search(r"\btypedef\s+$", source[max(0, m.start() - 40) : m.start()])
+            for part in _split_top(after.group(1)):
+                d = _DECLARATOR.match(part)
+                if d is None:
+                    continue
+                if typedef:
+                    self.aliases[d.group("name")] = (name, d.group("dims").strip())
+                else:
+                    self.inline_vars.append((end, d.group("name"), name, d.group("dims").strip()))
 
     @staticmethod
     def _parse_struct(body: str) -> _Struct:
@@ -559,12 +631,17 @@ class _Types:
             if end < 0:
                 flat.append(body[pos:])
                 break
-            flat.append(body[pos:k] + ";")
-            methods.append(body[k + 1 : end])
+            nested = _STRUCT_HEAD.search(body, pos, k + 1)
+            if nested is not None and nested.end() == k + 1:
+                # ``struct A { ... } a;``: the declarators follow the brace.
+                flat.append(body[pos : nested.start()] + ";" + nested.group(1) + " ")
+            else:
+                flat.append(body[pos:k] + ";")
+                methods.append(body[k + 1 : end])
             pos = end + 1
         members: dict[str, tuple[str, str]] = {}
-        for stmt in "".join(flat).split(";"):
-            stmt = re.sub(r"\balignas\s*\([^()]*\)", "", stmt).strip()
+        text = re.sub(r"\balignas\s*\([^()]*\)|\b(?:public|private|protected)\s*:", "", "".join(flat))
+        for stmt in map(str.strip, re.sub(r"\b(?:unsigned|signed)\s+int\b", "int", text).split(";")):
             m = re.match(r"^(?:const\s+)?([A-Za-z_][\w:]*(?:\s*<[^<>]*>)?)\s+(?=[A-Za-z_])([^()&*]*)$", stmt, re.DOTALL)
             if m is None:
                 continue
@@ -602,9 +679,27 @@ class _Types:
         except Exception:
             return _UNKNOWN_COUNT
 
-    @staticmethod
-    def base(name: str) -> str:
-        return re.sub(r"\s+", "", name).rsplit("::", 1)[-1] if "<" not in name else re.sub(r"\s+", " ", name)
+    def base(self, name: str) -> str:
+        """The name a type is known by: aliases resolved, namespaces and the
+        arguments of template structs dropped."""
+        for _ in range(8):
+            if "<" not in name:
+                name = re.sub(r"\s+", "", name).rsplit("::", 1)[-1]
+            else:
+                name = re.sub(r"\s+", " ", name).strip()
+                head = name.split("<", 1)[0].strip().rsplit("::", 1)[-1]
+                if head in self.structs or head in self.aliases:
+                    name = head
+            alias = self.aliases.get(name)
+            if alias is None or alias[1]:
+                break
+            name = alias[0]
+        return name
+
+    def array_alias(self, name: str) -> tuple[str, str] | None:
+        """``(element type, dims)`` if ``name`` is an alias of an array type."""
+        alias = self.aliases.get(self.base(name))
+        return alias if alias is not None and alias[1] else None
 
     def size(self, name: str, seen: tuple[str, ...] = ()) -> int:
         """Bytes of a type; an unknown one counts as one 32-bit scalar."""
@@ -612,9 +707,15 @@ class _Types:
         known = _scalar_type_bytes(name, {})
         if known is not None:
             return known[0]
+        m = _VEC_TEMPLATE.match(name)
+        if m is not None:
+            return self.size(m.group(1), seen) * int(m.group(2))
         m = _STD_ARRAY.match(name)
         if m is not None:
             return self.size(m.group(1), seen) * self._int(m.group(2).strip())
+        if name in self.aliases and name not in seen:
+            typ, dims = self.aliases[name]
+            return self.size(typ, (*seen, name)) * self.count(dims)
         if name not in self.structs or name in seen:
             return 4
         if name not in self._sizes:
@@ -625,16 +726,24 @@ class _Types:
 
     def aggregates(self, min_bytes: int) -> list[str]:
         """Array-holding structs of at least ``min_bytes``."""
-        return [t for t in self.structs if self.size(t) >= min_bytes and self.holds_array(t)]
+        return [t for t in (*self.structs, *self.aliases) if self.size(t) >= min_bytes and self.holds_array(t)]
 
     def large_math(self) -> list[str]:
         """Warp vector / matrix structs of more than 32 32-bit elements."""
         return [t for t in self.structs if _SMALL_MATH_STRUCT.match(t) and self.size(t) >= _HAND_UNROLL_MIN_BYTES]
 
+    def copied(self) -> list[str]:
+        """Structs with arrays (Warp's math structs too) large enough for a stale copy."""
+        return [
+            t
+            for t in (*self.structs, *self.aliases)
+            if self.size(t) >= _COPY_MIN_BYTES and (_SMALL_MATH_STRUCT.match(t) or self.holds_array(t))
+        ]
+
     def holds_array(self, name: str, seen: tuple[str, ...] = ()) -> bool:
         """Whether a type is (or contains) an array, Warp's math structs aside."""
         name = self.base(name)
-        if _STD_ARRAY.match(name):
+        if _STD_ARRAY.match(name) or self.array_alias(name):
             return True
         if name not in self.structs or name in seen or _SMALL_MATH_STRUCT.match(name):
             return False
@@ -674,6 +783,46 @@ def _body_arrays(types: _Types, body: str) -> dict[str, tuple[str, str]]:
     return found
 
 
+# ``(thread float4*)b``, ``(thread Q*)&b[0]``, ``reinterpret_cast<thread float4*>(b)``
+_CAST = re.compile(
+    r"(?:\(\s*(?:const\s+)?thread\s+(?:const\s+)?(?P<t1>\w+)\s*\*\s*\)|<\s*(?:const\s+)?thread\s+(?P<t2>\w+)\s*\*\s*>)"
+    r"[\s(]*(?P<addr>&?)\s*(?P<name>[A-Za-z_]\w*)\b"
+)
+
+
+def _wide_casts(types: _Types, body: str, arrays: dict[str, tuple[str, str]]) -> list[tuple[int, int, bool]]:
+    """Where ``body`` casts an array of 17+ 32-bit elements to a pointer to a
+    type wider than a scalar: such loads go stale from 17 elements on, not 33.
+    ``(name start, name end, is ``&name[..]``)``"""
+    out = []
+    for m in _CAST.finditer(body):
+        typ, dims = arrays.get(m.group("name"), ("", ""))
+        if dims and types.size(typ) * types.count(dims) >= _COPY_MIN_BYTES:
+            target = m.group("t1") or m.group("t2")
+            if _SCALAR_BYTES.get(target) is None:
+                out.append((m.start("name"), m.end("name"), bool(m.group("addr"))))
+    return out
+
+
+def _stale_copies(types: _Types, structs: list[str], body: str) -> dict[str, str]:
+    """Locals of the types ``structs`` that ``body`` indexes at run time and also
+    uses as a whole (copy, by-value argument, ...): name -> type."""
+    out = {}
+    for name, (typ, pointer) in _struct_vars(structs, body).items():
+        if pointer or not re.search(rf"(?<![\w.>]){name}\s*(?:\.\s*\w+\s*)+\[(?!\s*\w*\d\s*\])", body):
+            continue
+        if _SMALL_MATH_STRUCT.match(types.base(typ)):
+            # Their by-value helpers compile correctly, only plain copies do not.
+            if re.search(rf"(?<![=!<>])=\s*{name}\s*;", body):
+                out[name] = typ
+            continue
+        for m in re.finditer(rf"(?<![\w.>]){name}\b(?!\s*(?:\.|\[|->|=(?!=)))", body):
+            if not _is_declarator(body, m.start(), m.end()):
+                out[name] = typ
+                break
+    return out
+
+
 def _std_arrays(text: str) -> dict[str, str]:
     """Variables of type ``metal::array<T, N>``: name -> type."""
     pat = r"((?:metal::)?\barray\s*<[^<>;]*>)\s*&?\s*(\w+)\s*(?=[;={,)])"
@@ -698,12 +847,14 @@ def _struct_vars(names: list[str], text: str) -> dict[str, tuple[str, bool]]:
         return {}
     pat = re.compile(
         r"(?P<quals>(?:\b(?:const|thread|threadgroup|device|constant|static)\s+)*)"
-        r"\b(?P<type>" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + r")\s*(?P<ptr>[&*]?)\s*"
+        r"\b(?P<type>"
+        + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+        + r")\b(?:\s*<[^<>;{}()]*>)?(?P<post>(?:\s*\b(?:const|thread|threadgroup|device|constant)\b)*)\s*(?P<ptr>[&*]?)\s*"
         r"(?!operator\b)(?P<name>[A-Za-z_]\w*)\s*(?=[;=,){]|\[|$)(?P<more>(?:\s*,\s*[A-Za-z_]\w*\s*(?=[;,]))*)"
     )
     out: dict[str, tuple[str, bool]] = {}
     for m in pat.finditer(text):
-        if _NOT_PRIVATE.search(m.group("quals")):
+        if _NOT_PRIVATE.search(m.group("quals") + m.group("post")):
             continue
         for name in [m.group("name"), *re.findall(r"\w+", m.group("more"))]:
             out[name] = (m.group("type"), m.group("ptr") == "*")
@@ -720,7 +871,13 @@ def _struct_vars(names: list[str], text: str) -> dict[str, tuple[str, bool]]:
 class _BodyRewriter:
     """Collects the edits of one function body (see the section comment)."""
 
-    def __init__(self, types: _Types, callees: dict[str, list[list[str]]], body: str, min_bytes: int):
+    def __init__(
+        self,
+        types: _Types,
+        callees: dict[str, list[list[str]]],
+        body: str,
+        min_bytes: int,
+    ):
         self.types = types
         self.callees = callees
         self.text = _strip_comments(body)
@@ -790,6 +947,30 @@ class _BodyRewriter:
         self.insert(end, f" + {OPAQUE_ZERO})")
         return None
 
+    def whole(self, start: int, end: int, typ: str) -> None:
+        """A struct of ``typ`` used as a whole: copied, passed, returned, address taken.
+
+        The compiler lowers a copy to constant-offset vector loads, stale from
+        17 32-bit elements on, and forwards the original address into inlined
+        callees. ``__wp_opaque_ref`` adds the opaque zero to that address in
+        bytes; indexing the object (``&q + __wp_oz``) is not enough, because the
+        compiler may assume the index of a single object to be zero."""
+        if self.types.size(typ) < _COPY_MIN_BYTES:
+            return
+        before = self.text[:start].rstrip()
+        after = self.text[end : end + 40].lstrip()
+        if re.search(r"\bsizeof\s*\(?$", before) or re.match(r"=(?!=)", after):
+            return
+        if (not before or before[-1] in ";{}") and after.startswith(";"):
+            return  # a bare ``q;`` statement
+        call = self._call_of(start) if after[:1] in (",", ")") else None
+        if call is not None:
+            params = [p[call[1]] for p in self.callees.get(call[0], ()) if len(p) > call[1]]
+            if params and all("&" in p and self.types.base(typ) in re.findall(r"\w+", p) for p in params):
+                return  # by reference to a function that is guarded itself (BVH traversals stay in registers)
+        self.insert(start, "__wp_opaque_ref(")
+        self.insert(end, f", {OPAQUE_ZERO})")
+
     def chain(self, start: int, pos: int, name: str, typ: str, dims: str, pointer: bool) -> None:
         """Follow ``name[..].member[..]`` from ``pos`` to the first array it indexes."""
         while True:
@@ -798,6 +979,11 @@ class _BodyRewriter:
             if ch == "[":
                 if dims or pointer or _STD_ARRAY.match(self.types.base(typ)):
                     self.subscript(pos)
+                    end = _match_bracket(self.text, pos) + 1
+                    if dims.count("[") <= 1 and end and self.types.base(typ) in self.types.structs:
+                        rest = self.text[self._skip_space(end) :][:1]
+                        if rest in (",", ")", ";") and not _SMALL_MATH_STRUCT.match(self.types.base(typ)):
+                            self.whole(start, end, typ)
                 return
             if ch == ".":
                 pos += 1
@@ -807,6 +993,8 @@ class _BodyRewriter:
                 if dims:
                     end = len(self.text[:pos].rstrip())
                     self.decay(start, end, name, self.types.size(typ) * self.types.count(dims))
+                elif not pointer:
+                    self.whole(start, len(self.text[:pos].rstrip()), typ)
                 return
             m = re.compile(r"\s*(\w+)").match(self.text, pos)
             struct = self.types.structs.get(self.types.base(typ))
@@ -815,9 +1003,11 @@ class _BodyRewriter:
             pos = m.end()
             name = f"{name}.{m.group(1)}"
             typ, dims = struct.members[m.group(1)]
+            alias = self.types.array_alias(typ)
+            if alias is not None:
+                typ, dims = alias[0], dims + alias[1]
             pointer = False
-            whole = self.types.size(typ) * (self.types.count(dims) if dims else 1)
-            if whole < min(self.min_bytes, _HAND_UNROLL_MIN_BYTES) and not dims:
+            if self.types.size(typ) < _COPY_MIN_BYTES and not dims:
                 return
 
     def result(self) -> str:
@@ -833,8 +1023,13 @@ class _BodyRewriter:
 
 
 def _functions(source: str) -> list[tuple[str, str, int, int]]:
-    """``(name, parameters, body_open, body_close)`` of the top-level functions."""
+    """``(name, parameters, body_open, body_close)`` of the functions at namespace scope."""
     out = []
+    if "namespace" in source:
+        for m in _NAMESPACE.finditer(_strip_comments(source)):
+            end = _match_brace(source, m.end() - 1)
+            if end > 0:  # same length: offsets stay valid
+                source = source[: m.end() - 1] + ";" + source[m.end() : end] + ";" + source[end + 1 :]
     for params_at, open_at, close_at in _function_bodies(source):
         m = re.search(r"([A-Za-z_]\w*)\s*$", source[max(0, params_at - 200) : params_at]) if params_at >= 0 else None
         params = source[params_at:open_at] if params_at >= 0 else ""
@@ -867,7 +1062,18 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         for m in re.finditer(r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+(?:\([^)]*\))?)((?:[^\n]*\\\n)*[^\n]*)", clean)
     ]
     math_structs = types.large_math()
-    aggregates = {low: types.aggregates(low) for low in {min_bytes, max(min_bytes, _HAND_UNROLL_MIN_BYTES)}}
+    copied = types.copied()
+    # Smaller structs (Warp's tiles of 17 to 31 elements) are guarded, too, once
+    # a function indexes one at run time and copies it. All of them and in every
+    # function: an object that is guarded at some places only can go stale at the others.
+    struct_bytes = min_bytes
+    if min_bytes > _COPY_MIN_BYTES:
+        small = [t for t in copied if not _SMALL_MATH_STRUCT.match(t)]
+        if any(_stale_copies(types, small, clean[open_at + 1 : close_at]) for _f, _p, open_at, close_at in functions):
+            struct_bytes = _COPY_MIN_BYTES
+    hand_unrolled = types.aggregates(max(min_bytes, _HAND_UNROLL_MIN_BYTES))
+    guarded = types.aggregates(struct_bytes)
+    _refuse_macro_arrays(types, macros, functions, clean)
     pieces: list[str] = []
     pos = 0
     for func, params, open_at, close_at in functions:
@@ -876,9 +1082,16 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         rw = _BodyRewriter(types, callees, body, low)
         clean_params = _strip_comments(params)
         variables: dict[str, tuple[str, str, bool]] = {}
-        for var, (typ, pointer) in _struct_vars(aggregates[low], clean_params + "\n" + rw.text).items():
+        for var, (declared_type, pointer) in _struct_vars(
+            guarded if low == min_bytes else hand_unrolled, clean_params + "\n" + rw.text
+        ).items():
+            alias = types.array_alias(declared_type)
+            if alias is not None and not pointer:
+                variables[var] = (alias[0], alias[1], False)
+                continue
+            typ = types.base(declared_type)
             variables[var] = (typ, "", pointer)
-            hit = types.structs[typ].indexed_in_method
+            hit = types.structs[typ].indexed_in_method if typ in types.structs else None
             if (
                 hit is not None
                 and types.size(types.structs[typ].members[hit][0]) * types.count(types.structs[typ].members[hit][1])
@@ -892,6 +1105,9 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         for var, (typ, pointer) in _struct_vars([] if _WARP_HELPER.match(func) else math_structs, rw.text).items():
             if not pointer:
                 variables.setdefault(var, (typ, "", False))
+        for at, var, typ, dims in types.inline_vars:
+            if open_at < at < close_at and types.size(typ) * types.count(dims) >= low:
+                variables[var] = (typ, dims, False)
         arrays = _body_arrays(types, rw.text)
         for m in _ARRAY_REF.finditer(clean_params):
             if not re.search(r"\b(?:threadgroup|constant|device)\b[^,(]*$", clean_params[: m.start()]):
@@ -902,18 +1118,29 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         for var, (typ, dims) in arrays.items():
             if types.size(typ) * types.count(dims) >= low:
                 variables[var] = (typ, dims, False)
-        if not variables:
+        for start, end, address in _wide_casts(types, rw.text, arrays):
+            if rw.text[start:end] in variables:
+                continue  # followed below
+            if address:
+                rw.subscript(rw._skip_space(end))
+            else:
+                rw.insert(start, "(")
+                rw.insert(end, f" + {OPAQUE_ZERO})")
+        for var, typ in _stale_copies(types, copied, "" if _WARP_HELPER.match(func) else rw.text).items():
+            variables.setdefault(var, (types.base(typ), "", False))
+        if not variables and not rw.edits:
             continue
         for macro, text in macros:
+            if not re.search(rf"\b{re.escape(macro.split('(')[0])}\b", rw.text):
+                continue
             for var, (typ, dims, _p) in variables.items():
-                if not dims or types.size(typ) * types.count(dims) < _HAND_UNROLL_MIN_BYTES:
+                if types.size(typ) * (types.count(dims) if dims else 1) < _HAND_UNROLL_MIN_BYTES:
                     continue
-                called = re.search(rf"\b{re.escape(macro.split('(')[0])}\b", rw.text)
-                if called and re.search(rf"(?<![\w.>]){re.escape(var)}\s*\[", text):
+                if re.search(rf"(?<![\w.>]){re.escape(var)}\s*(?:\[|\.|->)", text):
                     _refuse(f"macro '{macro}' indexes the private array '{var}'")
         rw.shadowed = _scalar_names(rw.text) & {var for var, (_t, dims, _p) in variables.items() if dims}
         declared = {m.start("name") for m in _DECL.finditer(rw.text)}
-        names = "|".join(sorted(map(re.escape, variables), key=len, reverse=True))
+        names = "|".join(sorted(map(re.escape, variables), key=len, reverse=True)) or r"(?!)"
         for m in re.finditer(rf"(?<![\w.>])(?:{names})\b", rw.text):
             var = m.group(0)
             typ, dims, pointer = variables[var]
@@ -943,11 +1170,24 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         return source
     pieces.append(source[pos:])
     out = "".join(pieces)
+    helpers = _OPAQUE_HELPER + (_REF_HELPER if "__wp_opaque_ref(" in out else "")
     marker = "using namespace metal;\n"
     k = out.find(marker)
     if k >= 0:
-        return out[: k + len(marker)] + _OPAQUE_HELPER + out[k + len(marker) :]
-    return _OPAQUE_HELPER + out
+        return out[: k + len(marker)] + helpers + out[k + len(marker) :]
+    return helpers + out
+
+
+def _refuse_macro_arrays(
+    types: _Types, macros: list[tuple[str, str]], functions: list[tuple[str, str, int, int]], clean: str
+) -> None:
+    """Raise for a function that declares a large private array through a macro."""
+    for macro, text in macros:
+        for typ, dims in _body_arrays(types, text.replace("\\", " ").strip().rstrip(";") + ";").values():
+            if types.size(typ) * types.count(dims) >= _HAND_UNROLL_MIN_BYTES and any(
+                re.search(rf"\b{re.escape(macro.split('(')[0])}\b", clean[o:c]) for _f, _p, o, c in functions
+            ):
+                _refuse(f"macro '{macro}' declares a private array")
 
 
 def _is_declarator(text: str, start: int, end: int) -> bool:
