@@ -306,6 +306,19 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestMetalTransposeOfViews,
         TestMetalUnrollGuardRule,
     )
+    from warp.tests.test_metal_r16_warpfix import (
+        TestMetalBlockDimLanes,
+        TestMetalBsrCompress,
+        TestMetalGuardIndirectAccess,
+        TestMetalLargeCheckedLoads,
+        TestMetalNativeArrayViews,
+        TestMetalStructArrayFields,
+    )
+    from warp.tests.test_metal_r16_warpfix_review import (
+        TestMetalBlockDimLanesReview,
+        TestMetalGuardReview,
+        TestMetalTilesReview,
+    )
     from warp.tests.test_metal_runtime import TestMetalRuntime, TestMetalRuntimeSubprocess
     from warp.tests.test_metal_tiles_ext import (
         TestMetalMeshWinding,
@@ -576,6 +589,15 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestMetalR11Silent,
         TestMetalR11TileCholBackward,
         TestMetalR12FeatherstoneForward,
+        TestMetalBlockDimLanes,
+        TestMetalBsrCompress,
+        TestMetalGuardIndirectAccess,
+        TestMetalLargeCheckedLoads,
+        TestMetalNativeArrayViews,
+        TestMetalStructArrayFields,
+        TestMetalBlockDimLanesReview,
+        TestMetalGuardReview,
+        TestMetalTilesReview,
         TestMetalUpstream1190,
         TestMetalR14Fixes,
         TestMetalUpstream1200,
