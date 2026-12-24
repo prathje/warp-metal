@@ -11425,6 +11425,8 @@ def _build_kernel_header(source: str) -> str:
         parts.append(_NOISE_HELPERS)
     if "wp_svd" in source or "wp_qr3" in source or "wp_eig3" in source:
         parts.append(_SVD_HELPERS)
+    if "wp_eig3" in source and (3, 3, _F64_EMU_MSL) in seen_mat:
+        parts.append(_emit_eig3_f64_helpers())
     if (
         "wp_closest_point_edge_edge" in source
         or "wp_adj_closest_point_edge_edge" in source
@@ -13496,6 +13498,60 @@ __attribute__((noinline)) void wp_tile_sort_kv(KP k, VP v, int n) {
     }
 }
 """
+
+# The helpers ``wp_eig3`` is built from, in the order MSL needs them.
+_EIG3_F64_HELPER_NAMES = (
+    "wp_svd_rsqrt",
+    "wp_svd_mult_ab",
+    "wp_svd_mult_atb",
+    "wp_svd_quat_to_mat3",
+    "wp_svd_approx_givens_quat",
+    "wp_svd_jacobi_conjugation",
+    "wp_svd_jacobi_eigenanalysis",
+)
+
+
+def _emit_eig3_f64_helpers() -> str:
+    """``wp_eig3`` on an emulated-double ``mat33`` (``metal_fp64 = "emulate"``).
+
+    Instantiates the float helpers above for ``wp_f64``, with the double
+    config of svd.h (``JACOBI_ITERATIONS = 8``). Every operation is ``+ - * /``
+    or ``sqrt``, so the result is bit-exact with the CPU.
+    """
+    parts: list[str] = []
+    for name in _EIG3_F64_HELPER_NAMES:
+        m = re.search(rf"^inline [\w ]+ {name}\(.*?^\}}\n|^inline [\w ]+ {name}\([^\n]*\}}\n", _SVD_HELPERS, re.M | re.S)
+        if m is None:
+            raise MetalCodegenError(f"MSL codegen: helper {name} not found")
+        body = m.group(0)
+        if name == "wp_svd_jacobi_eigenanalysis":
+            if body.count("i < 4;") != 1:
+                raise MetalCodegenError("MSL codegen: unexpected Jacobi iteration count in the float helper")
+            body = body.replace("i < 4;", "i < 8;")
+        body = re.sub(r"(?<![\w.])(\d+\.\d+)f\b", lambda lit: _f64_lit(lit.group(1)), body)
+        parts.append(re.sub(r"\bfloat\b", _F64_EMU_MSL, body))
+    q = [f"Q.c[{i}]" for i in range(9)]
+    a = [f"A.c[{i}]" for i in range(9)]
+    t = [f"t[{i}]" for i in range(9)]
+    u = [f"u[{i}]" for i in range(9)]
+    mat, vec = f"wp_mat3x3_{_F64_EMU_MSL}", f"wp_vec3_{_F64_EMU_MSL}"
+    parts.append(
+        f"""\
+inline void wp_eig3({mat} A, thread {mat}& Q, thread {vec}& d) {{
+    wp_f64 qV[4], t[9], u[9];
+    wp_f64 s11 = A.c[0], s21 = A.c[3], s22 = A.c[4], s31 = A.c[6], s32 = A.c[7], s33 = A.c[8];
+    wp_svd_jacobi_eigenanalysis(s11, s21, s22, s31, s32, s33, qV);
+    wp_svd_quat_to_mat3(qV, {", ".join(q)});
+    wp_svd_mult_atb({", ".join(q + a + t)});
+    wp_svd_mult_ab({", ".join(t + q + u)});
+    d.c[0] = u[0];
+    d.c[1] = u[4];
+    d.c[2] = u[8];
+}}
+"""
+    )
+    return "".join(parts)
+
 # ``var_X = wp::tile_diag_add(M_tile, diag_vec, out_tile)`` — adds
 # ``diag_vec`` to the diagonal of ``M_tile``, returning the result.
 # The mujoco_warp dense-Euler kernel uses this for ``qM + dt*damping``.

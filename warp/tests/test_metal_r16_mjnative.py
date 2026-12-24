@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Metal: ``@wp.func_native`` snippets that compute in ``double``.
+"""Metal: ``@wp.func_native`` snippets that compute in ``double``, and ``wp.eig3`` on ``mat33d``.
 
 MSL has no ``double``. A snippet's double-precision locals are lowered to
 exact emulated binary64 (``wp_native_f64`` in ``codegen_metal.py``), so the
@@ -269,6 +269,44 @@ class TestMetalNativeDouble(unittest.TestCase):
             np.testing.assert_array_equal(ref.view(np.uint32), run("metal:0").view(np.uint32))
             assert np.abs(ref[1:]).min() > 0.0
             '''
+        )
+        _run_with_metal_native(self, body)
+
+    def test_eig3_float64_matches_cpu_bitwise(self):
+        # Newton's ``_eig_inertia``: normalize, decompose in float64, scale
+        # back. The double config runs 8 Jacobi sweeps instead of 4.
+        body = textwrap.dedent(
+            """
+            import numpy as np
+
+            wp.config.metal_fp64 = "emulate"
+
+            @wp.kernel
+            def k(a: wp.array[wp.mat33], d: wp.array[wp.vec3], q: wp.array[wp.mat33], dd: wp.array[wp.vec3d]):
+                i = wp.tid()
+                scale = wp.float64(wp.max(wp.abs(a[i][0, 0]), wp.abs(a[i][1, 1])))
+                vectors, values = wp.eig3(wp.mat33d(a[i]) / scale)
+                d[i] = wp.vec3(values * scale)
+                q[i] = wp.mat33(vectors)
+                dd[i] = values
+
+            n = 4096
+            rng = np.random.default_rng(3)
+            a = rng.normal(size=(n, 3, 3)) * 10.0 ** rng.uniform(-3, 2, size=(n, 1, 1))
+            a = a @ a.transpose(0, 2, 1)
+            a[0], a[1] = np.eye(3), np.diag([1.0, 2.0, 3.0])
+            a = a.astype(np.float32)
+            a = np.tril(a) + np.tril(a, -1).transpose(0, 2, 1)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                out = [wp.zeros(n, dtype=t, device=dev) for t in (wp.vec3, wp.mat33, wp.vec3d)]
+                wp.launch(k, dim=n, inputs=[wp.array(a, dtype=wp.mat33, device=dev)], outputs=out, device=dev)
+                res[dev] = [o.numpy() for o in out]
+            for c, m in zip(res["cpu"], res["metal:0"]):
+                np.testing.assert_array_equal(c.tobytes(), m.tobytes())
+            ref = np.sort(np.linalg.eigvalsh(a.astype(np.float64)), axis=1)
+            assert (np.abs(np.sort(res["cpu"][0], axis=1) - ref).max(axis=1) <= 2e-7 * ref[:, 2]).all()
+            """
         )
         _run_with_metal_native(self, body)
 
