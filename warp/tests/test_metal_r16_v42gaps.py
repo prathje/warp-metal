@@ -15,7 +15,8 @@
   ``wp.block_dim()``;
 - tile ops in a branch that compares compile-time constants to false
   (``warp.fem`` dispatch assembly);
-- ``max_blocks`` (not applied on Metal: warns when it would bind).
+- ``max_blocks`` (not applied on Metal: warns when it would bind);
+- CPU launches that take Metal arrays (wait for the pending Metal work).
 
 Where a block of one thread (CPU) cannot be the reference, the expected
 values come from NumPy.
@@ -342,15 +343,18 @@ class TestMetalR16V42Gaps(unittest.TestCase):
                         tile_add2(t, i, (j + 1) % 13, 1.0)
                 wp.tile_store(out[w], t)
 
-            # lanes that exchange values are real threads, which each hold their own copy of the tile
+            # lanes that are real threads each hold their own copy of the tile
+            @wp.func
+            def bump(a: wp.array2d[float], out: wp.array2d[float], n: float):
+                t = wp.tile_load(a, shape=(8, 1), offset=(0, 0), storage="shared")
+                tile_add2(t, 0, 0, n)
+                wp.tile_store(out, t, offset=(0, 0))
+
             @wp.kernel
-            def k_block(a: wp.array2d[int], out: wp.array2d[int]):
+            def k_block(a: wp.array3d[float], out: wp.array3d[float]):
                 w, lane = wp.tid()
-                acc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
-                n = wp.tile_reduce(wp.add, wp.tile(int(a[w, lane])))[0]
-                if lane == 0:
-                    tile_set(acc, 0, n)
-                wp.tile_store(out[w], acc)
+                n = wp.tile_reduce(wp.add, wp.tile(float(a[w, lane, 0])))[0]
+                bump(a[w], out[w], n)
 
             rng = np.random.default_rng(1)
             an = rng.integers(-2, K + 2, size=(5, K)).astype(np.int32)
@@ -377,12 +381,11 @@ class TestMetalR16V42Gaps(unittest.TestCase):
             np.testing.assert_allclose(res["metal:0"][3], fn.reshape(5, 3, 13) + 1.0, rtol=1e-6)
 
             dev = "metal:0"
+            a3 = wp.zeros((5, 32, 1), dtype=float, device=dev)
+            o3 = wp.zeros((5, 32, 1), dtype=float, device=dev)
             assert refused(
-                lambda: wp.launch_tiled(
-                    k_block, dim=[5], inputs=[wp.array(an, device=dev), wp.zeros((5, K), dtype=int, device=dev)],
-                    block_dim=32, device=dev,
-                ),
-                "tile",
+                lambda: wp.launch_tiled(k_block, dim=[5], inputs=[a3, o3], block_dim=32, device=dev),
+                "native snippet",
             )
             """
         )
@@ -517,7 +520,16 @@ class TestMetalR16V42Gaps(unittest.TestCase):
             ref, refq = reference(pn, an, 32)
             np.testing.assert_allclose(o, ref, rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(oq, refq, rtol=1e-4, atol=1e-4)
-            # other widths would run lane 0 alone
+            # other widths run lane 0 alone: the default CPU model (a block of one thread) ...
+            for BD in (64, 16):
+                pn, o, oq = launch(BD)
+                oc = wp.zeros((NB, BD), dtype=wp.vec3, device="cpu")
+                oqc = wp.zeros((NB, BD), dtype=wp.quat, device="cpu")
+                wp.launch_tiled(k, dim=[NB], inputs=[wp.array(pn, dtype=wp.vec3, device="cpu"), wp.array(an, device="cpu"), oc, oqc],
+                                block_dim=BD, device="cpu")
+                np.testing.assert_allclose(o, oc.numpy(), rtol=1e-5, atol=1e-6)
+            # ... and are refused when CPU is asked for real lanes, which the fold would not match
+            wp.config.enable_cpu_blocks = True
             for BD in (64, 16):
                 assert refused(lambda: launch(BD), "every lane does its own share"), BD
             """
@@ -612,6 +624,74 @@ class TestMetalR16V42Gaps(unittest.TestCase):
             """
         )
         _run_with_metal_native(self, snippet, timeout=120)
+
+    def test_cpu_launch_on_metal_arrays_waits_for_metal(self):
+        # Metal arrays are unified memory, so a CPU launch may take them; it
+        # must see the Metal launches, fills and copies queued before it.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.kernel
+            def heavy(a: wp.array[float], n: int):
+                i = wp.tid()
+                s = float(0.0)
+                for k in range(n):
+                    s += wp.sin(float(k + i)) * 1.0e-9
+                a[i] = a[i] + 1.0 + s * 0.0
+
+            @wp.kernel
+            def read(a: wp.array[float], out: wp.array[float]):
+                i = wp.tid()
+                out[i] = a[i]
+
+            @wp.struct
+            class S:
+                a: wp.array[float]
+
+            @wp.kernel
+            def read_s(s: S, out: wp.array[float]):
+                i = wp.tid()
+                out[i] = s.a[i]
+
+            N = 1 << 16
+            bad = 0
+            for trial in range(20):
+                a = wp.zeros(N, dtype=float, device="metal:0")
+                out = wp.zeros(N, dtype=float, device="cpu")
+                for _ in range(5):
+                    wp.launch(heavy, dim=N, inputs=[a, 2000], device="metal:0")
+                if trial % 3 == 0:
+                    wp.launch(read, dim=N, inputs=[a, out], device="cpu")
+                elif trial % 3 == 1:
+                    s = S(); s.a = a
+                    wp.launch(read_s, dim=N, inputs=[s, out], device="cpu")
+                else:
+                    cmd = wp.launch(read, dim=N, inputs=[a, out], device="cpu", record_cmd=True)
+                    wp.launch(heavy, dim=N, inputs=[a, 2000], device="metal:0")
+                    cmd.launch()
+                    out.assign(out.numpy() - 1.0)
+                bad += int(not np.all(out.numpy() == 5.0))
+            assert bad == 0, f"{bad} of 20 CPU launches read Metal arrays before the pending Metal work had run"
+
+            # CPU writes are seen by the next Metal launch
+            a = wp.zeros(N, dtype=float, device="metal:0")
+            o2 = wp.zeros(N, dtype=float, device="metal:0")
+            wp.launch(heavy, dim=N, inputs=[a, 10], device="cpu")
+            wp.launch(read, dim=N, inputs=[a, o2], device="metal:0")
+            assert np.all(o2.numpy() == 1.0), "a CPU launch's writes were lost"
+
+            try:
+                with wp.ScopedCapture(device="metal:0") as cap:
+                    wp.launch(heavy, dim=N, inputs=[a, 10], device="metal:0")
+                    wp.launch(read, dim=N, inputs=[a, out], device="cpu")
+                raise AssertionError("a CPU launch on Metal arrays inside a Metal capture must raise")
+            except RuntimeError as e:
+                assert "graph capture is active" in str(e), e
+
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=180)
 
     def test_ir_blocks_one_line_braces(self):
         from warp._src.codegen_metal import _IRBlocks  # noqa: PLC0415

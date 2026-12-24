@@ -29054,18 +29054,22 @@ def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
 
 
 def _check_tiled_lane_exchange(kernel, artifact, dim, dims: tuple, block_dim: int) -> None:
-    """Refuse to fold a ``wp.launch_tiled`` kernel whose lanes exchange values.
+    """Refuse to fold a lane-exchanging ``wp.launch_tiled`` kernel when CPU runs real lanes.
 
-    The fold runs lane 0 alone. That is the whole block for a kernel that
-    strides over ``wp.block_dim()`` (which reads 1), but a kernel that reads
-    its lane, never asks for the block width and passes per-lane values
-    between lanes through a ``wp.tile()`` does one lane's share of the work
-    per thread: folded, the other lanes' work would silently never run
-    (mujoco_warp's ``_kinematics_lanes`` left every body after the first
-    unwritten).
+    The fold runs lane 0 alone, which is what CPU does by default (a block
+    of one thread). With ``wp.config.enable_cpu_blocks`` CPU runs every lane
+    like CUDA, and then the fold matches neither: a kernel that reads its
+    lane, never asks for the block width and passes per-lane values between
+    lanes through a ``wp.tile()`` does one lane's share of the work per
+    thread, so the other lanes' work would silently never run (mujoco_warp's
+    ``_kinematics_lanes`` test left every body after the first unwritten).
     """
+    import warp.config as _wp_cfg  # noqa: PLC0415
+
     if (
         isinstance(dim, _TiledLaunchDim)
+        and block_dim > 1
+        and _wp_cfg.enable_cpu_blocks
         and getattr(artifact, "lane_value_tile", False)
         and getattr(artifact, "lane_tid_arity", 0) == len(dims)
         and not getattr(artifact, "lane_uses_block_dim", False)
@@ -29073,10 +29077,10 @@ def _check_tiled_lane_exchange(kernel, artifact, dim, dims: tuple, block_dim: in
         raise MetalCodegenError(
             f"Kernel '{kernel.key}' (wp.launch_tiled, block_dim={block_dim}) reads its lane of wp.tid(), passes "
             "per-lane values between lanes through a wp.tile() and never reads wp.block_dim(): every lane does "
-            "its own share of the work. Metal runs a kernel as real lanes only with block_dim=32 and tile ops "
-            "that all have a per-lane lowering; this launch would run lane 0 alone and silently skip the rest. "
-            "Use block_dim=32 with per-lane tile ops, or stride over wp.block_dim() so one lane can do a "
-            "block's work."
+            "its own share of the work, and wp.config.enable_cpu_blocks asks for real lanes on CPU too. Metal "
+            "runs a kernel as real lanes only with block_dim=32 and tile ops that all have a per-lane lowering; "
+            "this launch would run lane 0 alone and silently skip the rest. Use block_dim=32 with per-lane "
+            "tile ops, or stride over wp.block_dim() so one lane can do a block's work."
         )
 
 

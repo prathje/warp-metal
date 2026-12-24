@@ -11697,6 +11697,62 @@ def _warn_unknown_launch_array_access(kernel, arg_name: str, value: warp.array, 
     )
 
 
+def _metal_array_arg(value, depth: int = 0):
+    """The first Metal array among a launch argument and the arrays it holds, else ``None``."""
+    if value is None or isinstance(value, (int, float, bool, str)):
+        return None
+    if warp._src.types.is_array(value):
+        dev = getattr(value, "device", None)
+        if dev is not None and dev.is_metal:
+            return value
+        if isinstance(value, warp.indexedarray):
+            for held in (value.data, *value.indices):
+                found = _metal_array_arg(held, depth + 1)
+                if found is not None:
+                    return found
+        return None
+    if depth < 4 and isinstance(value, warp._src.codegen.StructInstance):
+        for name in value._cls.vars:
+            found = _metal_array_arg(getattr(value, name, None), depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _metal_settle_for_cpu_launch(kernel, fwd_args, adj_args) -> None:
+    """Finish pending Metal work before a CPU kernel reads Metal arrays.
+
+    Metal arrays live in unified memory, so a CPU launch can take them (as it
+    can take CUDA managed memory). The GPU work queued on them (launches,
+    fills, copies) runs asynchronously though, and the CPU kernel runs at
+    once: without a wait it reads what the arrays held before that work.
+    Inside a Metal capture the launch would run once while recording and
+    never in the replays, so it raises there.
+    """
+    found = None
+    for args in (fwd_args, adj_args):
+        if args:
+            for a in args:
+                found = _metal_array_arg(a)
+                if found is not None:
+                    break
+        if found is not None:
+            break
+    if found is None:
+        return
+    device = found.device
+    if device.is_capturing:
+        raise RuntimeError(
+            f"Error launching kernel '{kernel.key}' on device 'cpu': it takes an array on '{device}' while a graph "
+            f"capture is active on that device. A CPU launch is not recorded, so it would run once and be missing "
+            f"from every replay. Launch on '{device}' (e.g. inside wp.ScopedDevice('{device}'))."
+        )
+    if warp.config.metal_native_dispatch:
+        from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
+
+        get_dispatcher().sync()
+
+
 def _validate_launch_array_access(kernel, arg_name: str, value: warp.array, device: Device) -> None:
     mode = warp.config.launch_array_access_mode
 
@@ -12483,6 +12539,8 @@ class Launch:
         """
         apic_capture = _get_apic_capture_for_device(self.device)
         if self.device.is_cpu:
+            if runtime.metal_devices:
+                _metal_settle_for_cpu_launch(self.kernel, self.fwd_args, self.adj_args)
             if apic_capture is not None:
                 # Under an active APIC CPU capture, record the launch so it
                 # replays from the byte stream. fwd_args is required to emit
@@ -13044,6 +13102,8 @@ def launch(
 
         # run kernel
         elif device.is_cpu:
+            if runtime.metal_devices and not record_cmd:
+                _metal_settle_for_cpu_launch(kernel, fwd_args, adj_args)
             if adjoint:
                 if hooks.backward is None:
                     raise RuntimeError(
