@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Metal round-16 fixes: ``wp.block_dim()`` with an explicit lane dim."""
+"""Metal round-16 fixes.
+
+``wp.block_dim()`` with an explicit lane dim, bounds-checked loads of large tiles
+(endless compiles) and the private-array guard for hand-written MSL.
+"""
 
 import textwrap
 import unittest
@@ -125,6 +129,154 @@ class TestMetalBlockDimLanes(unittest.TestCase):
             """
         )
         _run_with_metal_native(self, snippet, timeout=240)
+
+
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalLargeCheckedLoads(unittest.TestCase):
+    """Apple's compiler unrolled the branches of a bounds-checked load.
+
+    One 16x64 ``wp.tile_load`` kept it busy for hours (warp-nn's element-wise
+    ops, GRU and LSTM cells). The timeout is the test.
+    """
+
+    def test_large_tile_loads_compile_and_match_cpu(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            def make_map(R, C):
+                @wp.kernel(module="unique", enable_backward=False)
+                def k_map(x: wp.array2d[float], o: wp.array2d[float]):
+                    i, j = wp.tid()
+                    t = wp.tile_map(wp.tanh, wp.tile_load(x, shape=(R, C), offset=(i * R, j * C)))
+                    wp.tile_store(o, t, offset=(i * R, j * C))
+                return k_map
+
+            R, C, K = 16, 64, 16
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def k_cell(w: wp.array3d[float], x: wp.array2d[float], o: wp.array2d[float]):
+                # the shape of a GRU / LSTM cell: several gemms in run-time loops
+                i, j = wp.tid()
+                out = wp.tile_load(o, shape=(R, C), offset=(i * R, j * C))
+                for g in range(w.shape[0]):
+                    acc = wp.tile_zeros(shape=(C, R), dtype=float)
+                    for k in range((x.shape[1] + K - 1) // K):
+                        a = wp.tile_load(w[g], shape=(C, K), offset=(j * C, k * K))
+                        b = wp.tile_load(x, shape=(R, K), offset=(i * R, k * K))
+                        wp.tile_matmul(a, wp.tile_transpose(b), acc)
+                    out += wp.tile_transpose(acc)
+                wp.tile_store(o, out, offset=(i * R, j * C))
+
+            rng = np.random.default_rng(0)
+            B, H, I = 19, 70, 20
+            xs = rng.standard_normal((B, H)).astype(np.float32)
+            xi = rng.standard_normal((B, I)).astype(np.float32)
+            ws = rng.standard_normal((3, H, I)).astype(np.float32)
+            for shape in ((16, 64), (32, 32), (8, 64)):
+                k = make_map(*shape)
+                dim = [-(-B // shape[0]), -(-H // shape[1])]
+                res = {}
+                for dev in ("cpu", "metal:0"):
+                    o = wp.zeros((B, H), dtype=float, device=dev)
+                    wp.launch_tiled(k, dim=dim, inputs=[wp.array(xs, device=dev), o], block_dim=256, device=dev)
+                    res[dev] = o.numpy()
+                np.testing.assert_allclose(res["metal:0"], res["cpu"], atol=1e-6, err_msg=str(shape))
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                o = wp.array(xs, device=dev)
+                wp.launch_tiled(k_cell, dim=[2, 2], inputs=[wp.array(ws, device=dev), wp.array(xi, device=dev), o],
+                                block_dim=256, device=dev)
+                res[dev] = o.numpy()
+            np.testing.assert_allclose(res["metal:0"], res["cpu"], rtol=1e-5, atol=1e-5)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=120)
+
+
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalGuardIndirectAccess(unittest.TestCase):
+    """Constant indices that reach a private array indirectly (r15 review R1-R3)."""
+
+    def test_indirect_constant_indices(self):
+        snippet = textwrap.dedent(
+            """
+            import ctypes
+            import numpy as np
+            from warp._src.codegen_metal import MetalCodegenError
+            from warp._src.metal_dispatch import get_dispatcher
+
+            HEAD = "#include <metal_stdlib>\\nusing namespace metal;\\n"
+            SIG = ("[[kernel]] void k(const device float* g [[buffer(0)]], device float* x [[buffer(1)]]) {"
+                   "int n = int(g[0]) + NN - 1;")
+
+            def fill(a):
+                return ("for (int i = 0; i < n; ++i) %s[i] = g[i]; float t = 0; "
+                        "for (int i = 0; i < n; ++i) t += %s[i]; x[1] = t; " % (a, a))
+
+            Q = "struct Q { float d[NN]; }; "
+            # name: (declarations before the kernel, body, may raise)
+            cases = {
+                "helper pointer": ("inline float at(thread float* p) { return p[3]; }",
+                                   "float b[NN]; " + fill("b") + "x[0] = at(b);", False),
+                "helper reference": ("template <int K> inline float at(thread float (&p)[K]) { return p[3]; }",
+                                     "float b[NN]; " + fill("b") + "x[0] = at(b);", False),
+                "pointer arithmetic": ("", "float b[NN]; " + fill("b") + "x[0] = *(b + 3);", False),
+                "alias pointer": ("", "float b[NN]; thread float* p = b; " + fill("b") + "x[0] = p[3];", False),
+                "two declarators": ("", "float a[4], b[NN]; a[0] = 0; " + fill("b") + "x[0] = b[3] + a[0];", False),
+                "macro size": ("\\n#define SZ NN\\n", "float b[SZ]; " + fill("b") + "x[0] = b[3];", False),
+                "metal::array": ("", "metal::array<float, NN> b; " + fill("b") + "x[0] = b[3];", False),
+                "struct pointer": (Q + "inline float at(thread Q* q) { return q->d[3]; }",
+                                   "Q q; " + fill("q.d") + "x[0] = at(&q);", False),
+                "nested struct": (Q + "struct U { Q q; float y; };", "U u; " + fill("u.q.d") + "x[0] = u.q.d[3];", False),
+                # R2: Warp's vector / matrix structs indexed outside their helpers
+                "wp_vec": ("struct wp_vecNN_float { float c[NN]; };",
+                           "wp_vecNN_float v; " + fill("v.c") + "x[0] = v.c[3];", False),
+                # R3: a function with a hand-written #pragma unroll
+                "pragma unroll": ("", "float b[NN];\\n#pragma unroll\\nfor (int i = 0; i < NN; ++i) b[i] = 0;\\n"
+                                  + fill("b") + "x[0] = b[3];", False),
+                # cannot be rewritten: refused
+                "array address": ("", "float b[NN]; " + fill("b") + "x[0] = (*&b)[3];", True),
+                "auto reference": ("", "float b[NN]; thread auto& r = b; " + fill("b") + "x[0] = r[3];", True),
+                "macro index": ("\\n#define AT(i) b[i]\\n", "float b[NN]; " + fill("b") + "x[0] = AT(3);", True),
+                "member function": ("struct Q { float d[NN]; float at(int i) const thread { return d[i]; } };",
+                                    "Q q; " + fill("q.d") + "x[0] = q.at(3);", True),
+            }
+            disp = get_dispatcher()
+            for name, (pre, body, raises) in cases.items():
+                for n in (32, 33, 64):
+                    src = (HEAD + pre + SIG + body + "}").replace("NN", str(n))
+                    try:
+                        pso = disp.compile(src, "k")
+                    except MetalCodegenError as e:
+                        assert raises and n > 32, (name, n, str(e))
+                        continue
+                    assert not raises or n <= 32, (name, n)
+                    gin = np.arange(1, n + 1, dtype=np.float32)
+                    bg, ag = disp.alloc(4 * n)
+                    ctypes.memmove(ag, gin.ctypes.data, 4 * n)
+                    bx, ax = disp.alloc(8)
+                    ctypes.memset(ax, 0, 8)
+                    disp.dispatch(pso, [bg, bx], (1, 1, 1), (1, 1, 1))
+                    disp.sync()
+                    x = np.ctypeslib.as_array((ctypes.c_float * 2).from_address(ax)).copy()
+                    np.testing.assert_array_equal(x, [gin[3], gin.sum()], err_msg=f"{name} {n}")
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_hand_unrolled_small_arrays_stay_in_registers(self):
+        from warp._src.metal_unroll_guard import guard
+
+        src = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "[[kernel]] void k(device float* x [[buffer(0)]]) {\n  float r[%d];\n"
+            "#pragma unroll\n  for (int i = 0; i < %d; ++i) r[i] = x[i];\n  x[0] = r[3];\n}\n"
+        )
+        self.assertEqual(guard(src % (32, 32)), src % (32, 32))
+        self.assertIn("r[(3) + __wp_oz]", guard(src % (33, 33)))
 
 
 if __name__ == "__main__":

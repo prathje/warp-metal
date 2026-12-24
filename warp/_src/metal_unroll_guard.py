@@ -44,10 +44,17 @@ through an opaque zero (``x.c[(i) + __wp_oz]``, ``__wp_oz`` loaded once per
 function from a ``volatile`` local). Random kernels of both shapes: 25-30%
 wrong by default, 0 of 600 with the transform; the Warp tile sweeps
 (cholesky / solves / matmul / fft, forward and backward, N 2..128) match CPU.
-Warp's own matrix / vector structs (``wp_mat66`` ...) are not counted.
 
-Functions with a hand-written ``#pragma unroll`` are left as written (the
-author keeps those arrays in registers on purpose). A hand-written source can
+An array that decays to a pointer (helper arguments, aliases, pointer
+arithmetic) carries the opaque offset along, ``(b + __wp_oz)``; accesses that
+cannot be followed (``&b``, references of deduced type, macros or member
+functions that index the array) raise ``MetalCodegenError``. Warp's own vector /
+matrix structs are read through by-value helpers, which compile correctly, so
+only direct subscripts of them outside those helpers are rewritten.
+
+In functions with a hand-written ``#pragma unroll``, arrays of up to 32
+elements are left as written (the author keeps them in registers on purpose;
+Kamino's fused PADMM kernel); larger ones are guarded. A hand-written source can
 also opt out with a ``warp-metal-unroll-guard: exempt``
 comment once its build has been compared with a rolled one (``force``);
 ``WARP_METAL_UNROLL_GUARD_EXEMPT=<entry substrings>`` does the same from the
@@ -195,7 +202,29 @@ def private_aggregates(source: str) -> tuple[int, int]:
 
 def needs_guard(source: str) -> bool:
     largest, _total = private_aggregates(source)
-    return largest >= GUARD_MIN_AGGREGATE_BYTES
+    if largest >= GUARD_MIN_AGGREGATE_BYTES:
+        return True
+    # Declarations the simple census does not see (nested structs, several
+    # declarators, macro sizes, ...) and Warp math structs indexed in place.
+    clean = _strip_comments(source)
+    types = _Types(clean)
+    big = types.aggregates(GUARD_MIN_AGGREGATE_BYTES)
+    math = types.large_math()
+    for func, _params, open_at, close_at in _functions(clean):
+        body = clean[open_at + 1 : close_at]
+        if _struct_vars(big, body):
+            return True
+        for name in _struct_vars([] if _WARP_HELPER.match(func) else math, body):
+            if re.search(rf"(?<![\w.>]){name}\s*\.\s*\w+\s*\[", body):
+                return True
+        if any(types.size(t) >= GUARD_MIN_AGGREGATE_BYTES for t in _std_arrays(body).values()):
+            return True
+        if any(
+            types.size(t) * types.count(dims) >= GUARD_MIN_AGGREGATE_BYTES
+            for t, dims in _body_arrays(types, body).values()
+        ):
+            return True
+    return False
 
 
 def disable_unrolling(source: str, override_hints: bool = False) -> str:
@@ -286,10 +315,7 @@ def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
 
 OPAQUE_ZERO = "__wp_oz"
 _OPAQUE_HELPER = (
-    "static inline __attribute__((always_inline)) int __wp_opaque_zero() {\n"
-    "    volatile int z = 0;\n"
-    "    return z;\n"
-    "}\n"
+    "static inline __attribute__((always_inline)) int __wp_opaque_zero() {\n    volatile int z = 0;\n    return z;\n}\n"
 )
 _HAND_UNROLL = re.compile(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+unroll\b")
 # Floating-point pragmas at the start of a function body (they must open the
@@ -425,6 +451,397 @@ def _function_bodies(source: str) -> list[tuple[int, int, int]]:
     return bodies
 
 
+# ---------------------------------------------------------------------------
+# Access analysis
+# ---------------------------------------------------------------------------
+# Apple's bug does not care how the constant index is spelled, so the rewrite
+# follows an aggregate through nested structs, pointers and references:
+# subscripts of the object itself are rewritten in place, and an array that
+# decays to a pointer (``f(b, 3)``, ``p = b``, ``*(b + 3)``) becomes
+# ``(b + __wp_oz)``, which makes every later constant offset from it run-time
+# as well. What cannot be followed raises (:func:`_refuse`).
+
+# In a function with a hand-written ``#pragma unroll``, arrays up to this size
+# (32 floats, not affected by the stale-load bug) stay in registers as the
+# author intended; larger ones are guarded like everywhere else.
+_HAND_UNROLL_MIN_BYTES = 132
+# Array sizes that cannot be resolved (template parameter, unknown macro).
+_UNKNOWN_COUNT = 1 << 16
+
+_STRUCT_HEAD = re.compile(r"\bstruct\s+(\w+)\s*(?::[^;{(]*)?\{")
+_STD_ARRAY = re.compile(r"^(?:metal::)?array\s*<\s*(.+?)\s*,\s*([^,<>]+)>$")
+_CONST_DEF = re.compile(
+    r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+([^\n]+)$"
+    r"|\b(?:constant|constexpr|const)\s+(?:constant\s+|constexpr\s+|const\s+|static\s+)*(?:int|uint|size_t|short|ushort)\s+"
+    r"(\w+)\s*=\s*([^;,]+);"
+)
+# Any declaration statement with at least one ``name[...]`` or std-style
+# ``array<T, N>`` declarator that ``_DECL`` may not understand: several
+# declarators, namespaced types, sizes that are not plain numbers, references.
+_WIDE_DECL = re.compile(
+    r"(?:^|(?<=[;{}(]))[ \t]*(?P<quals>(?:(?:const|thread|volatile|threadgroup|constant|device|static|constexpr)\s+)*)"
+    r"(?!(?:return|using|typedef|struct|else|goto|case|if|for|while|do|switch|delete|new|template|public|private)\b)"
+    r"(?P<type>[A-Za-z_]\w*(?:\s*::\s*\w+)*(?:\s*<[^;<>{}()]*>)?)\s*(?P<rest>[\s(&]\s*[&A-Za-z_(][^;{}]*(?:\{[^;{}]*\}[^;{}]*)*);",
+    re.MULTILINE,
+)
+_DECLARATOR = re.compile(r"^\s*(?P<name>[A-Za-z_]\w*)\s*(?P<dims>(?:\[[^\[\]]*\]\s*)*)(?:=.*|\{.*)?$", re.DOTALL)
+_ARRAY_REF = re.compile(r"(?P<type>[A-Za-z_][\w:]*)\s*\(\s*&\s*(?P<name>\w+)\s*\)\s*(?P<dims>(?:\[[^\[\]]*\]\s*)+)")
+# Functions of Warp's own MSL runtime (``wp_mat_mul_...``, operators).
+_WARP_HELPER = re.compile(r"(?:adj_)?wp_|operator\b|$")
+_NOT_PRIVATE = re.compile(r"\b(?:threadgroup|constant|device|static)\b")
+
+
+def _refuse(what: str):
+    from warp._src.codegen_metal import MetalCodegenError  # noqa: PLC0415
+
+    raise MetalCodegenError(
+        f"Metal shader source: {what}. Apple's compiler silently returns wrong values for private arrays of more "
+        "than 32 32-bit elements accessed at constant indices, and Warp cannot rewrite this access to avoid it "
+        "(see warp/_src/metal_unroll_guard.py). Index the array directly in the function that declares it, make it "
+        f"smaller, or opt the source out with a '{EXEMPT_MARKER}' comment after checking its results."
+    )
+
+
+def _strip_comments(text: str) -> str:
+    """``text`` with comments blanked out (same length and offsets)."""
+
+    def blank(m: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", m.group(0))
+
+    return re.sub(r"//[^\n]*|/\*.*?\*/", blank, text, flags=re.DOTALL) if "//" in text or "/*" in text else text
+
+
+def _split_top(text: str) -> list[str]:
+    """Split at commas outside brackets."""
+    out, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append(text[start:i])
+            start = i + 1
+    out.append(text[start:])
+    return out
+
+
+class _Struct:
+    """Members of a struct: name -> (type, array dims or "")."""
+
+    def __init__(self, members: dict[str, tuple[str, str]], indexed_in_method: str | None):
+        self.members = members
+        self.indexed_in_method = indexed_in_method
+
+
+class _Types:
+    """Sizes and members of the types of one (comment-free) source."""
+
+    def __init__(self, source: str):
+        self.consts: dict[str, str] = {}
+        for m in _CONST_DEF.finditer(source):
+            self.consts[m.group(1) or m.group(3)] = (m.group(2) or m.group(4)).strip()
+        self.structs: dict[str, _Struct] = {}
+        for m in _STRUCT_HEAD.finditer(source):
+            end = _match_brace(source, m.end() - 1)
+            if end > 0 and m.group(1) not in self.structs:
+                self.structs[m.group(1)] = self._parse_struct(source[m.end() : end])
+        self._sizes: dict[str, int] = {}
+
+    @staticmethod
+    def _parse_struct(body: str) -> _Struct:
+        methods: list[str] = []
+        flat: list[str] = []
+        pos = 0
+        while True:
+            k = body.find("{", pos)
+            end = _match_brace(body, k) if k >= 0 else -1
+            if end < 0:
+                flat.append(body[pos:])
+                break
+            flat.append(body[pos:k] + ";")
+            methods.append(body[k + 1 : end])
+            pos = end + 1
+        members: dict[str, tuple[str, str]] = {}
+        for stmt in "".join(flat).split(";"):
+            stmt = re.sub(r"\balignas\s*\([^()]*\)", "", stmt).strip()
+            m = re.match(r"^(?:const\s+)?([A-Za-z_][\w:]*(?:\s*<[^<>]*>)?)\s+(?=[A-Za-z_])([^()&*]*)$", stmt, re.DOTALL)
+            if m is None:
+                continue
+            for part in _split_top(m.group(2)):
+                d = _DECLARATOR.match(part)
+                if d is not None:
+                    members[d.group("name")] = (m.group(1), d.group("dims").strip())
+        arrays = [n for n, (_t, dims) in members.items() if dims]
+        hit = None
+        if arrays:
+            pat = re.compile(r"(?<![\w.])(?:this\s*->\s*)?(" + "|".join(map(re.escape, arrays)) + r")\s*\[")
+            hit = next((m.group(1) for b in methods for m in pat.finditer(b)), None)
+        return _Struct(members, hit)
+
+    def count(self, dims: str) -> int:
+        n = 1
+        for d in re.findall(r"\[([^\[\]]*)\]", dims):
+            n *= self._int(d.strip())
+        return n
+
+    def _int(self, expr: str, depth: int = 0) -> int:
+        for _ in range(8):
+            new = re.sub(
+                r"[A-Za-z_]\w*",
+                lambda m: f"({self.consts[m.group(0)]})" if m.group(0) in self.consts else m.group(0),
+                expr,
+            )
+            if new == expr:
+                break
+            expr = new
+        if not re.fullmatch(r"[\d\s()+*/%<>-]+", expr) or "**" in expr or len(expr) > 200:
+            return _UNKNOWN_COUNT
+        try:
+            return int(eval(expr.replace("/", "//"), {"__builtins__": {}}))  # digits and operators only
+        except Exception:
+            return _UNKNOWN_COUNT
+
+    @staticmethod
+    def base(name: str) -> str:
+        return re.sub(r"\s+", "", name).rsplit("::", 1)[-1] if "<" not in name else re.sub(r"\s+", " ", name)
+
+    def size(self, name: str, seen: tuple[str, ...] = ()) -> int:
+        """Bytes of a type; an unknown one counts as one 32-bit scalar."""
+        name = self.base(name)
+        known = _scalar_type_bytes(name, {})
+        if known is not None:
+            return known[0]
+        m = _STD_ARRAY.match(name)
+        if m is not None:
+            return self.size(m.group(1), seen) * self._int(m.group(2).strip())
+        if name not in self.structs or name in seen:
+            return 4
+        if name not in self._sizes:
+            self._sizes[name] = sum(
+                self.size(t, (*seen, name)) * self.count(dims) for t, dims in self.structs[name].members.values()
+            )
+        return self._sizes[name]
+
+    def aggregates(self, min_bytes: int) -> list[str]:
+        """Array-holding structs of at least ``min_bytes``."""
+        return [t for t in self.structs if self.size(t) >= min_bytes and self.holds_array(t)]
+
+    def large_math(self) -> list[str]:
+        """Warp vector / matrix structs of more than 32 32-bit elements."""
+        return [t for t in self.structs if _SMALL_MATH_STRUCT.match(t) and self.size(t) >= _HAND_UNROLL_MIN_BYTES]
+
+    def holds_array(self, name: str, seen: tuple[str, ...] = ()) -> bool:
+        """Whether a type is (or contains) an array, Warp's math structs aside."""
+        name = self.base(name)
+        if _STD_ARRAY.match(name):
+            return True
+        if name not in self.structs or name in seen or _SMALL_MATH_STRUCT.match(name):
+            return False
+        return any(dims or self.holds_array(t, (*seen, name)) for t, dims in self.structs[name].members.values())
+
+
+def _match_brace(source: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _body_arrays(types: _Types, body: str) -> dict[str, tuple[str, str]]:
+    """Private arrays declared in ``body`` (comment-free): name -> (type, dims).
+
+    Array references ``T (&r)[N] = b`` count as arrays of their own."""
+    found: dict[str, tuple[str, str]] = {}
+    for m in _DECL.finditer(body):
+        if m.group("dims"):
+            found[m.group("name")] = (m.group("type"), m.group("dims"))
+    for m in _WIDE_DECL.finditer(body):
+        if _NOT_PRIVATE.search(m.group("quals")) or "[" not in m.group("rest"):
+            continue
+        for part in _split_top(m.group("rest")):
+            d = _DECLARATOR.match(part)
+            if d is not None and d.group("dims"):
+                found.setdefault(d.group("name"), (m.group("type"), d.group("dims")))
+    for m in _ARRAY_REF.finditer(body):
+        if not re.search(r"\b(?:threadgroup|constant|device)\b[^;{},]*$", body[: m.start()][-80:]):
+            found.setdefault(m.group("name"), (m.group("type"), m.group("dims")))
+    return found
+
+
+def _std_arrays(text: str) -> dict[str, str]:
+    """Variables of type ``metal::array<T, N>``: name -> type."""
+    pat = r"((?:metal::)?\barray\s*<[^<>;]*>)\s*&?\s*(\w+)\s*(?=[;={,)])"
+    return {m.group(2): m.group(1) for m in re.finditer(pat, text)}
+
+
+def _scalar_names(body: str) -> set[str]:
+    """Names ``body`` (comment-free) also declares without array dims."""
+    names: set[str] = set()
+    for m in _WIDE_DECL.finditer(body):
+        for part in _split_top(m.group("rest")):
+            d = _DECLARATOR.match(part.lstrip("&* \t\n"))
+            if d is not None and not d.group("dims"):
+                names.add(d.group("name"))
+    return names
+
+
+def _struct_vars(names: list[str], text: str) -> dict[str, tuple[str, bool]]:
+    """Variables / parameters of the struct types ``names`` in ``text``:
+    name -> (type, is_pointer). Other address spaces are left out."""
+    if not names:
+        return {}
+    pat = re.compile(
+        r"(?P<quals>(?:\b(?:const|thread|threadgroup|device|constant|static)\s+)*)"
+        r"\b(?P<type>" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + r")\s*(?P<ptr>[&*]?)\s*"
+        r"(?!operator\b)(?P<name>[A-Za-z_]\w*)\s*(?=[;=,){]|\[|$)(?P<more>(?:\s*,\s*[A-Za-z_]\w*\s*(?=[;,]))*)"
+    )
+    out: dict[str, tuple[str, bool]] = {}
+    for m in pat.finditer(text):
+        if _NOT_PRIVATE.search(m.group("quals")):
+            continue
+        for name in [m.group("name"), *re.findall(r"\w+", m.group("more"))]:
+            out[name] = (m.group("type"), m.group("ptr") == "*")
+    grow = bool(out)
+    while grow:
+        grow = False
+        for m in re.finditer(r"\bauto\s*&?\s*([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;", text):
+            if m.group(2) in out and m.group(1) not in out:
+                out[m.group(1)] = out[m.group(2)]
+                grow = True
+    return out
+
+
+class _BodyRewriter:
+    """Collects the edits of one function body (see the section comment)."""
+
+    def __init__(self, types: _Types, callees: dict[str, list[list[str]]], body: str, min_bytes: int):
+        self.types = types
+        self.callees = callees
+        self.text = _strip_comments(body)
+        self.source = body
+        self.min_bytes = min_bytes
+        self.shadowed: set[str] = set()
+        self.edits: dict[int, tuple[int, str]] = {}  # start -> (end, replacement), zero-width inserts included
+
+    def insert(self, at: int, text: str) -> None:
+        old = self.edits.get(at)
+        self.edits[at] = (at, (old[1] if old else "") + text)
+
+    def subscript(self, open_idx: int) -> None:
+        end = _match_bracket(self.text, open_idx)
+        if end >= 0:
+            self.insert(open_idx + 1, "(")
+            self.insert(end, f") + {OPAQUE_ZERO}")
+
+    def _skip_space(self, i: int) -> int:
+        while i < len(self.text) and self.text[i].isspace():
+            i += 1
+        return i
+
+    def _call_of(self, at: int) -> tuple[str, int] | None:
+        """``(callee, argument index)`` if ``at`` starts a call argument."""
+        depth, arg, i = 0, 0, at - 1
+        while i >= 0 and self.text[i] not in ";{}":
+            ch = self.text[i]
+            if ch in ")]":
+                depth += 1
+            elif ch in "([":
+                if depth == 0:
+                    if ch == "[":
+                        return None
+                    m = re.search(r"([A-Za-z_]\w*)\s*(?:<[^<>;]*>)?\s*$", self.text[max(0, i - 200) : i])
+                    return (m.group(1), arg) if m and m.group(1) not in _KEYWORDS else None
+                depth -= 1
+            elif ch == "," and depth == 0:
+                arg += 1
+            i -= 1
+        return None
+
+    def decay(self, start: int, end: int, name: str, size: int) -> None:
+        """An array of ``size`` bytes used without a subscript: a pointer from here on."""
+        # Up to 32 elements a constant index reads correctly: leave as is.
+        refuse = _refuse if size >= _HAND_UNROLL_MIN_BYTES else (lambda what: None)
+        if name in self.shadowed:
+            return refuse(f"uses '{name}' both for a private array and for another variable of the same function")
+        before = self.text[:start].rstrip()
+        if re.search(r"\bsizeof\s*\(?$", before):
+            return None
+        if before.endswith("&") and not before.endswith("&&"):
+            return refuse(f"takes the address of the whole private array '{name}'")
+        if re.search(r"&\s*\(?\s*\w+\s*\)?\s*(?:\[[^\[\]]*\]\s*)*=$", before):
+            if re.search(r"&\s*\w+\s*\)\s*(?:\[[^\[\]]*\]\s*)+=$", before):
+                return None  # ``T (&r)[N] = b``: r is guarded as an array itself
+            return refuse(f"binds a reference to the private array '{name}'")
+        call = self._call_of(start)
+        if call is not None and re.fullmatch(r"\s*[,)].*", self.text[end : end + 40], re.DOTALL):
+            params = [p[call[1]] for p in self.callees.get(call[0], ()) if len(p) > call[1]]
+            refs = [p for p in params if "&" in p]
+            if refs:
+                if len(refs) != len(params) or not all(_ARRAY_REF.search(p) for p in refs):
+                    return refuse(f"passes the private array '{name}' by reference to '{call[0]}'")
+                return None  # ``T (&p)[N]``: guarded inside the callee
+        self.insert(start, "(")
+        self.insert(end, f" + {OPAQUE_ZERO})")
+        return None
+
+    def chain(self, start: int, pos: int, name: str, typ: str, dims: str, pointer: bool) -> None:
+        """Follow ``name[..].member[..]`` from ``pos`` to the first array it indexes."""
+        while True:
+            pos = self._skip_space(pos)
+            ch = self.text[pos : pos + 1]
+            if ch == "[":
+                if dims or pointer or _STD_ARRAY.match(self.types.base(typ)):
+                    self.subscript(pos)
+                return
+            if ch == ".":
+                pos += 1
+            elif self.text.startswith("->", pos):
+                pos += 2
+            else:
+                if dims:
+                    end = len(self.text[:pos].rstrip())
+                    self.decay(start, end, name, self.types.size(typ) * self.types.count(dims))
+                return
+            m = re.compile(r"\s*(\w+)").match(self.text, pos)
+            struct = self.types.structs.get(self.types.base(typ))
+            if m is None or struct is None or m.group(1) not in struct.members:
+                return
+            pos = m.end()
+            name = f"{name}.{m.group(1)}"
+            typ, dims = struct.members[m.group(1)]
+            pointer = False
+            whole = self.types.size(typ) * (self.types.count(dims) if dims else 1)
+            if whole < min(self.min_bytes, _HAND_UNROLL_MIN_BYTES) and not dims:
+                return
+
+    def result(self) -> str:
+        if not self.edits:
+            return self.source
+        out, pos = [], 0
+        for at in sorted(self.edits):
+            out.append(self.source[pos:at])
+            out.append(self.edits[at][1])
+            pos = at
+        out.append(self.source[pos:])
+        return "".join(out)
+
+
+def _functions(source: str) -> list[tuple[str, str, int, int]]:
+    """``(name, parameters, body_open, body_close)`` of the top-level functions."""
+    out = []
+    for params_at, open_at, close_at in _function_bodies(source):
+        m = re.search(r"([A-Za-z_]\w*)\s*$", source[max(0, params_at - 200) : params_at]) if params_at >= 0 else None
+        params = source[params_at:open_at] if params_at >= 0 else ""
+        out.append((m.group(1) if m else "", params, open_at, close_at))
+    return out
+
+
 def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> str:
     """Index every private aggregate of ``min_bytes`` or more through an
     opaque zero (a ``volatile`` load), so that no access has a compile-time
@@ -436,78 +853,83 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
     Works per top-level function: the aggregates are that function's
     parameters and locals (arrays, array-holding structs of ``min_bytes`` or
     more, ``auto`` copies of them), only that body is rewritten, and the
-    body gets its own ``__wp_oz``."""
-    structs = _struct_sizes(source)
-    big_types = {t for t, (size, has_array) in structs.items() if has_array and size >= min_bytes}
-    types_pat = (
-        re.compile(
-            r"\b(?:" + "|".join(sorted(map(re.escape, big_types), key=len, reverse=True)) + r")\s*&?\s*"
-            r"(?!operator\b)([A-Za-z_]\w*)\s*(?=[;=,)\[])"
-        )
-        if big_types
-        else None
-    )
-    # Array members of those structs: Warp's tiles / vectors use ``c``,
-    # hand-written structs may name them anything.
-    member_names = {"c"}
-    for m in _STRUCT_DEF.finditer(source):
-        if m.group(1) in big_types:
-            member_names |= set(_ARRAY_MEMBER.findall(m.group(2)))
-    members = "|".join(sorted(map(re.escape, member_names), key=len, reverse=True))
-    type_names = set(_SCALAR_BYTES) | set(structs) | {"thread", "const", "volatile"}
-    type_names |= {
-        f"{b}{n}{m}"
-        for b in ("float", "int", "uint", "half", "short", "ushort", "char", "uchar", "bool")
-        for n in "234"
-        for m in ("", "x2", "x3", "x4")
-    }
+    body gets its own ``__wp_oz``. Arrays that reach other functions or
+    pointers carry the opaque offset with them. Raises ``MetalCodegenError``
+    for the accesses that cannot be rewritten."""
+    clean = _strip_comments(source)
+    types = _Types(clean)
+    functions = _functions(source)
+    callees: dict[str, list[list[str]]] = {}
+    for name, params, _open, _close in functions:
+        callees.setdefault(name, []).append(_split_top(params.strip()[1:-1]))
+    macros = [
+        (m.group(1), m.group(2))
+        for m in re.finditer(r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+(?:\([^)]*\))?)((?:[^\n]*\\\n)*[^\n]*)", clean)
+    ]
+    math_structs = types.large_math()
+    aggregates = {low: types.aggregates(low) for low in {min_bytes, max(min_bytes, _HAND_UNROLL_MIN_BYTES)}}
     pieces: list[str] = []
     pos = 0
-    changed = False
-    for params_at, open_at, close_at in _function_bodies(source):
-        params = source[params_at:open_at] if params_at >= 0 else ""
+    for func, params, open_at, close_at in functions:
         body = source[open_at + 1 : close_at]
-        if _HAND_UNROLL.search(body):
-            # Hand-written ``#pragma unroll`` (Warp's codegen never emits it):
-            # the author keeps these arrays in registers on purpose. Kamino's
-            # fused PADMM kernel rewritten this way ran run-to-run
-            # nondeterministic in dr_legs, while unguarded it is deterministic
-            # and bitwise equal to a fully rolled build (r15_tchol/NOTES.md).
+        low = max(min_bytes, _HAND_UNROLL_MIN_BYTES) if _HAND_UNROLL.search(body) else min_bytes
+        rw = _BodyRewriter(types, callees, body, low)
+        clean_params = _strip_comments(params)
+        variables: dict[str, tuple[str, str, bool]] = {}
+        for var, (typ, pointer) in _struct_vars(aggregates[low], clean_params + "\n" + rw.text).items():
+            variables[var] = (typ, "", pointer)
+            hit = types.structs[typ].indexed_in_method
+            if (
+                hit is not None
+                and types.size(types.structs[typ].members[hit][0]) * types.count(types.structs[typ].members[hit][1])
+                >= _HAND_UNROLL_MIN_BYTES
+            ):
+                _refuse(f"a member function of 'struct {typ}' indexes its array '{hit}'")
+        # Warp's math structs are read through by-value helpers, which compile
+        # correctly (and must stay cheap: Kamino's hot kernels are full of
+        # them). Kernels and hand-written functions that subscript such a
+        # local directly are at risk like any other array.
+        for var, (typ, pointer) in _struct_vars([] if _WARP_HELPER.match(func) else math_structs, rw.text).items():
+            if not pointer:
+                variables.setdefault(var, (typ, "", False))
+        arrays = _body_arrays(types, rw.text)
+        for m in _ARRAY_REF.finditer(clean_params):
+            if not re.search(r"\b(?:threadgroup|constant|device)\b[^,(]*$", clean_params[: m.start()]):
+                arrays.setdefault(m.group("name"), (m.group("type"), m.group("dims")))
+        for var, typ in _std_arrays(clean_params + "\n" + rw.text).items():
+            if types.size(typ) >= low:
+                variables.setdefault(var, (typ, "", False))
+        for var, (typ, dims) in arrays.items():
+            if types.size(typ) * types.count(dims) >= low:
+                variables[var] = (typ, dims, False)
+        if not variables:
             continue
-        struct_vars: set[str] = set()
-        if types_pat is not None:
-            struct_vars = {m.group(1) for m in types_pat.finditer(params + "\n" + body)}
-            grow = True
-            while grow:
-                grow = False
-                for m in re.finditer(r"\bauto\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;", body):
-                    if m.group(2) in struct_vars and m.group(1) not in struct_vars:
-                        struct_vars.add(m.group(1))
-                        grow = True
-        array_vars: set[str] = set()
-        for m in _DECL.finditer(body):
-            if not m.group("dims"):
+        for macro, text in macros:
+            for var, (typ, dims, _p) in variables.items():
+                if not dims or types.size(typ) * types.count(dims) < _HAND_UNROLL_MIN_BYTES:
+                    continue
+                called = re.search(rf"\b{re.escape(macro.split('(')[0])}\b", rw.text)
+                if called and re.search(rf"(?<![\w.>]){re.escape(var)}\s*\[", text):
+                    _refuse(f"macro '{macro}' indexes the private array '{var}'")
+        rw.shadowed = _scalar_names(rw.text) & {var for var, (_t, dims, _p) in variables.items() if dims}
+        declared = {m.start("name") for m in _DECL.finditer(rw.text)}
+        names = "|".join(sorted(map(re.escape, variables), key=len, reverse=True))
+        for m in re.finditer(rf"(?<![\w.>])(?:{names})\b", rw.text):
+            var = m.group(0)
+            typ, dims, pointer = variables[var]
+            before = rw.text[: m.start()].rstrip()
+            word = re.search(r"([A-Za-z_]\w*|[>&*,(])$", before[-64:])
+            if m.start() in declared or _is_declarator(rw.text, m.start(), m.end()):
                 continue
-            t = _scalar_type_bytes(m.group("type"), structs)
-            if t is not None and t[0] * _dims_count(m.group("dims")) >= min_bytes:
-                array_vars.add(m.group("name"))
-        if not struct_vars and not array_vars:
-            continue
-        new_body = body
-        if struct_vars:
-            names = "|".join(sorted(map(re.escape, struct_vars), key=len, reverse=True))
-            new_body = _rewrite_subscripts(new_body, re.compile(rf"(?<![\w.>])(?:{names})\s*\.\s*(?:{members})\b"))
-        if array_vars:
-            names = "|".join(sorted(map(re.escape, array_vars), key=len, reverse=True))
-            # not the declaration ``T name[N]`` (its name position, or a type
-            # name right before)
-            decl_starts = {m.start("name") for m in _DECL.finditer(new_body) if m.group("dims")}
-            new_body = _rewrite_subscripts(
-                new_body, re.compile(rf"(?<![\w.>])(?:{names})\b(?=\s*\[)"), type_names, decl_starts
-            )
+            end = m.end()
+            if word and word.group(1) == "*" and before[:-1].rstrip().endswith("(") and pointer:
+                close = rw._skip_space(end)  # ``(*p).member``
+                end = close + 1 if rw.text[close : close + 1] == ")" else end
+                pointer = False
+            rw.chain(m.start(), end, var, typ, dims, pointer)
+        new_body = rw.result()
         if new_body == body:
             continue
-        changed = True
         # After leading pragma lines: ``#pragma clang fp ...`` must stay at
         # the start of the compound statement.
         lead = _LEADING_PRAGMAS.match(new_body)
@@ -517,7 +939,7 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
         pieces.append(f"\n    const int {OPAQUE_ZERO} = __wp_opaque_zero();")
         pieces.append(new_body[k:])
         pos = close_at
-    if not changed:
+    if not pieces:
         return source
     pieces.append(source[pos:])
     out = "".join(pieces)
@@ -526,3 +948,21 @@ def opaque_indices(source: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> s
     if k >= 0:
         return out[: k + len(marker)] + _OPAQUE_HELPER + out[k + len(marker) :]
     return _OPAQUE_HELPER + out
+
+
+def _is_declarator(text: str, start: int, end: int) -> bool:
+    """Whether the name at ``start:end`` is being declared here."""
+    if re.search(r"\(\s*&\s*$", text[max(0, start - 16) : start]) and re.match(r"\s*\)\s*\[", text[end : end + 8]):
+        return True  # ``T (&name)[N]``
+    stmt = max(text.rfind(c, 0, start) for c in ";{}") + 1
+    m = _WIDE_DECL.match(text, stmt) if stmt else None
+    m = m or _WIDE_DECL.search(text, stmt, text.find(";", end) + 1 or len(text))
+    if m is None or not m.start("rest") <= start < m.end("rest"):
+        return False
+    offset = m.start("rest")
+    for part in _split_top(m.group("rest")):
+        d = _DECLARATOR.match(part)
+        if d is not None and offset + d.start("name") == start:
+            return True
+        offset += len(part) + 1
+    return False
