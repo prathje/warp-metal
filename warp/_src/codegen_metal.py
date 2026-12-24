@@ -8532,7 +8532,7 @@ _TILE_SCALAR_ALT = "|".join(_MSL_PREFIX_TO_SAME)
 _TILE_NAME_PAT = re.compile(rf"\bwp_tile_(\d+)x(\d+)_({_TILE_SCALAR_ALT})(?![\w])")
 
 
-# Largest tile (elements) whose bounds-checked load may be unrolled.
+# Largest tile (elements) whose bounds-checked load tests every element.
 _CHECKED_LOAD_UNROLL_MAX = 256
 
 
@@ -8590,27 +8590,34 @@ def _emit_tile_struct(rows: int, cols: int, msl_scalar: str) -> str:
     # compiler unrolls inner loops of up to ~96 iterations and its back end is
     # superlinear in the number of branches: a single 16x32 load takes 5 s, a
     # 16x64 or 32x32 one spins MTLCompilerService for hours at GBs of memory
-    # (warp-nn's element-wise ops and GRU / LSTM cells). Rolled, they build in
-    # well under a second. Smaller tiles keep the compiler's choice.
-    roll = "#pragma clang loop unroll(disable)" if rows * cols > _CHECKED_LOAD_UNROLL_MAX else None
+    # (warp-nn's element-wise ops and GRU / LSTM cells). Large tiles therefore
+    # copy the part inside the array without a test per element.
     parts.append("template <typename T>")
     parts.append(
         f"inline {name} {name}_load(T arr, int base, int row_stride, int row_off, int col_off, "
         "int n_rows, int n_cols) {"
     )
-    parts.append(f"    {name} t;")
-    if roll:
-        parts.append(f"    {roll}")
-    parts.append(f"    for (int i = 0; i < {rows}; ++i) {{")
-    parts.append("        int r = row_off + i;")
-    if roll:
-        parts.append(f"        {roll}")
-    parts.append(f"        for (int j = 0; j < {cols}; ++j) {{")
-    parts.append("            int c = col_off + j;")
-    parts.append("            bool in_range = r >= 0 && r < n_rows && c >= 0 && c < n_cols;")
-    parts.append(
-        f"            t.c[i * {cols} + j] = in_range ? arr[base + r * row_stride + c] : {_sc_zero(msl_scalar)};"
-    )
+    if rows * cols > _CHECKED_LOAD_UNROLL_MAX:
+        parts.append(
+            f"    if (row_off >= 0 && row_off + {rows} <= n_rows && col_off >= 0 && col_off + {cols} <= n_cols)"
+        )
+        parts.append(f"        return {name}_load(arr, base, row_stride, row_off, col_off);")
+        parts.append(f"    {name} t;")
+        parts.append(f"    for (int k = 0; k < {rows * cols}; ++k) t.c[k] = {_sc_zero(msl_scalar)};")
+        parts.append(f"    int i1 = min({rows}, n_rows - row_off), j1 = min({cols}, n_cols - col_off);")
+        parts.append("    for (int i = max(0, -row_off); i < i1; ++i) {")
+        parts.append("        for (int j = max(0, -col_off); j < j1; ++j) {")
+        parts.append(f"            t.c[i * {cols} + j] = arr[base + (row_off + i) * row_stride + (col_off + j)];")
+    else:
+        parts.append(f"    {name} t;")
+        parts.append(f"    for (int i = 0; i < {rows}; ++i) {{")
+        parts.append("        int r = row_off + i;")
+        parts.append(f"        for (int j = 0; j < {cols}; ++j) {{")
+        parts.append("            int c = col_off + j;")
+        parts.append("            bool in_range = r >= 0 && r < n_rows && c >= 0 && c < n_cols;")
+        parts.append(
+            f"            t.c[i * {cols} + j] = in_range ? arr[base + r * row_stride + c] : {_sc_zero(msl_scalar)};"
+        )
     parts.append("        }")
     parts.append("    }")
     parts.append("    return t;")
