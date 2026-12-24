@@ -4326,6 +4326,7 @@ def fold_views(
     extra_const_ints: dict[str, int] | None = None,
     struct_locals: dict[str, Any] | None = None,
     struct_arg_arrays_out: dict[str, tuple[str, tuple[str, ...]]] | None = None,
+    wrap_field_indices=None,
 ) -> tuple[list[Node], set[str]]:
     """Fold view aliases through the tree.
 
@@ -4343,6 +4344,10 @@ def fold_views(
     field of a struct-typed KERNEL ARG the body touches. The fold rewrites
     those accesses against the synthetic array name (e.g.
     ``qp_arg__points``); the caller must bind a matching array input.
+
+    ``wrap_field_indices(nodes, aliases)`` wraps the negative indices of
+    accesses through values loaded from struct-local array fields
+    (:func:`wrap_negative_array_indices` with ``field_aliases``).
 
     Returns ``(rewritten_nodes, skip_decls)`` — local labels whose top-
     level declarations should be suppressed (the slice_t and view
@@ -4394,6 +4399,22 @@ def fold_views(
         struct_local_types=struct_local_types,
         synthetic_out=struct_arg_arrays_out,
     )
+    if wrap_field_indices is not None:
+        # Synthetic arrays of struct arguments are wrapped after the fold.
+        stored = {
+            lbl: (view_aliases[lbl][0], len(view_aliases[lbl][1]))
+            for lbl in field_load_aliases
+            if view_aliases[lbl][0] in array_arg_labels
+        }
+        if stored:
+            # The wrapped index labels are new, so resolve the aliases again.
+            return fold_views(
+                wrap_field_indices(nodes, stored),
+                adj,
+                extra_const_ints=extra_const_ints,
+                struct_locals=struct_locals,
+                struct_arg_arrays_out=struct_arg_arrays_out,
+            )
     backed_field_ptrs = set(field_ptr_backing)
 
     # A view can be taken OF an array-typed struct field — warp.fem's
@@ -5036,6 +5057,44 @@ def _collect_field_ptr_shape_aliases(
             _collect_field_ptr_shape_aliases(n.body, field_ptr_backing, ptr_shift, val_shift)
 
 
+# A folded view handed to a ``@wp.func_native`` snippet (the expression built
+# by ``codegen_metal._native_array_view_expr``).
+_NATIVE_VIEW_EXPR_PAT = re.compile(
+    r"wp_native_array<(?P<elem>[^<>]*)>::make\(\s*reinterpret_cast<ulong>\(\s*var_(?P<lbl>\w+)\s*\)\s*,"
+    r"\s*(?P<nd>[1-4])\s*(?P<dims>(?:,\s*(?:0|\(int\)\w+_shape\[\d\])\s*){4})\)"
+)
+
+
+def _rewrite_native_views(raw: str, view_aliases: dict[str, tuple[str, list[str]]]) -> str:
+    """Address a view of a kernel array inside a native-snippet call.
+
+    ``row = a[w]`` (or an array field of a struct argument) is only an alias
+    of its base array; the snippet gets the base's device address plus the
+    offset of the leading indices, and the trailing dims of its shape.
+    """
+
+    def sub(m: re.Match) -> str:
+        alias = view_aliases.get(m.group("lbl"))
+        if alias is None:
+            return m.group(0)
+        base, lead = alias
+        elem, nd, n_lead = m.group("elem"), int(m.group("nd")), len(lead)
+        offset = "0"
+        for k, lbl in enumerate(lead):
+            term = f"(long)wp_wrap_index(var_{lbl}, {base}_shape[{k}])"
+            offset = term if k == 0 else f"({offset} * (long){base}_shape[{k}] + {term})"
+        for k in range(n_lead, n_lead + nd):
+            if n_lead:
+                offset = f"{offset} * (long){base}_shape[{k}]"
+        addr = f"reinterpret_cast<ulong>(var_{base})"
+        if n_lead:
+            addr += f" + (ulong)({offset}) * sizeof({elem})"
+        dims = ", ".join(f"(int){base}_shape[{n_lead + d}]" if d < nd else "0" for d in range(4))
+        return f"wp_native_array<{elem}>::make({addr}, {nd}, {dims})"
+
+    return _NATIVE_VIEW_EXPR_PAT.sub(sub, raw)
+
+
 def _apply_view_rewrites(
     nodes: tuple[Node, ...] | list[Node],
     slice_aliases: dict[str, str],
@@ -5356,6 +5415,10 @@ def _apply_view_rewrites(
                     )
                 )
                 continue
+
+        if isinstance(n, _RawLine) and "wp_native_array<" in n.raw:
+            out.append(_RawLine(raw=_rewrite_native_views(n.raw, view_aliases)))
+            continue
 
         # 3. Recurse into structured bodies.
         if isinstance(n, If):
@@ -6321,6 +6384,7 @@ def wrap_negative_array_indices(
     arr_ndims: dict[str, int],
     var_msl_types: dict[str, str],
     const_ints: dict[str, int],
+    field_aliases: dict[str, tuple[str, int]] | None = None,
 ) -> list[Node]:
     """Wrap negative indices into ``[0, shape)`` the way native Warp does.
 
@@ -6330,9 +6394,14 @@ def wrap_negative_array_indices(
     maps local labels to their MSL scalar type so each temporary keeps the
     index's own width (an ``int64`` index is not truncated). ``const_ints``
     maps constant locals to their values.
+
+    ``field_aliases`` (label -> (array, leading dims already indexed)) limits
+    the pass to accesses through these labels: values read back from array
+    fields the kernel itself assigned (``s.a = arr; s.a[-1]``), which only
+    :func:`fold_views` can trace to their array.
     """
     nonneg = _nonneg_locals(nodes, const_ints)
-    views: dict[str, tuple[str, int]] = {}
+    views: dict[str, tuple[str, int]] = dict(field_aliases or {})
 
     def rewrite(n: Node) -> list[Node]:
         if isinstance(n, Assign) and isinstance(n.expr, Builtin) and n.expr.name in _WRAP_INDEX_OPS:
@@ -6348,7 +6417,7 @@ def wrap_negative_array_indices(
         args = _split_top_level_args(n.raw[open_i + 1 : close_i])
         m = _WRAP_INDEX_NAME.match(args[0].strip()) if args else None
         arr = m.group(1) if m else ""
-        if arr in arr_ndims:
+        if arr in arr_ndims and field_aliases is None:
             base, dim0 = arr, 0
         elif arr in views:
             base, dim0 = views[arr]
