@@ -179,6 +179,7 @@ from warp._src.codegen_metal_locals import fold_array_copy_aliases as _fold_arra
 from warp._src.codegen_metal_locals import fold_dynamic_array_locals as _fold_dynamic_array_locals
 from warp._src.codegen_metal_locals import fold_empty_struct_array_fields as _fold_empty_struct_array_fields
 from warp._src.codegen_metal_locals import fold_local_arrays as _fold_local_arrays
+from warp._src.codegen_metal_locals import fold_struct_element_tiles as _fold_struct_element_tiles
 from warp._src.codegen_metal_locals import lower_inlined_array_slots as _lower_inlined_array_slots
 from warp.config import DeterministicMode
 
@@ -14714,6 +14715,23 @@ def _translate_tile_intrinsics(
             )
         # Shape (1,1) collapses to a scalar local (see ``_msl_var_type``);
         # there's no wp_tile_1x1 struct/helper, so emit a direct subscript.
+        if rows == 1 and cols == 1 and vec_n_elem > 0:
+            # One vec / quat / spatial element: gather its components. (A
+            # scalar read assigned to the vector local would broadcast the
+            # first component for ``floatN`` and not compile for ``wp_vecN``.)
+            _e0 = f"(({row_off}) * ({row_stride}) + ({col_off})) * {vec_n_elem}"
+            comps = []
+            for _k in range(vec_n_elem):
+                _c = f"{arr}[{base_expr} + {_e0} + {_k}]"
+                comps.append(f"wp_f64_to_f32({_c})" if is_f64_src else _c)
+            elem = f"{_msl_vec_ctor(vec_n_elem, msl_scalar)}({', '.join(comps)})"
+            if shaped:
+                zeros = ", ".join([_sc_zero(msl_scalar)] * vec_n_elem)
+                elem = (
+                    f"(({_in_src(row_off, col_off)}) ? {elem} : "
+                    f"{_msl_vec_ctor(vec_n_elem, msl_scalar)}({zeros}))"
+                )
+            return f"var_{lhs} = {elem}"
         if rows == 1 and cols == 1:
             elem = f"{arr}[{base_expr} + ({row_off}) * ({row_stride}) + ({col_off})]"
             elem = _f64_elem_read(elem) if is_f64_src else elem
@@ -14925,6 +14943,20 @@ def _translate_tile_intrinsics(
                 f"if (({lead_ok}) && _ds_i >= 0 && _ds_i < (int){arr_name}_shape[{len(lead_idx_args)}]) "
                 f"{{ {write} }} }}"
             )
+        if rows == 1 and cols == 1 and vec_n_elem > 0:
+            # One vec / quat / spatial element (a plain vector local): store
+            # its components. ``floatN`` and ``wp_vecN`` both index with [].
+            _e0 = f"(({row_off}) * ({row_stride}) + ({col_off})) * {vec_n_elem}"
+            writes = []
+            for _k in range(vec_n_elem):
+                value = f"{tile_var}[{_k}]"
+                value = f"wp_f32_to_f64({value})" if is_f64_dst else value
+                target = f"{arr}[{base_expr} + {_e0} + {_k}]"
+                if arr_name in atomic_output_names:
+                    writes.append(f"atomic_store_explicit(&{target}, {value}, memory_order_relaxed);")
+                else:
+                    writes.append(f"{target} = {value};")
+            return f"if ({_ok(row_off, col_off)}) {{ {' '.join(writes)} }}"
         # Shape (1,1) tile is a scalar local — store with a direct subscript.
         if rows == 1 and cols == 1:
             value = f"wp_f32_to_f64({tile_var})" if is_f64_dst else tile_var
@@ -19740,6 +19772,11 @@ def _generate_msl_kernel_uncached(
     # Component stores into array elements inside inlined ``@wp.func``
     # bodies (``arr[i][j, k] = x`` on an array the function was passed).
     _ast_nodes = _lower_inlined_array_slots(_ast_nodes, adj)
+    # One-element tiles of struct values (``wp.tile_reduce(fn, wp.tile(s))[0]``).
+    _ast_nodes, _struct_tile_skip, _st_ctypes = _fold_struct_element_tiles(
+        _ast_nodes, adj, _inlined_struct_locals, _inlined_var_ctypes, coop=_coop_n_early > 0
+    )
+    _inlined_var_ctypes.update(_st_ctypes)
     # Drop statically-dead branches (geom-type constants baked by kernel
     # builders) BEFORE the view/field folds — dead mesh-only branches
     # reference array struct fields that are never assigned for the live
@@ -19807,7 +19844,7 @@ def _generate_msl_kernel_uncached(
     if _has_print:
         _handle_metal_print(adj.fun_name)
     _ast_nodes, _drop_skip = _ast_fold_drop(_ast_nodes, adj, _inlined_var_ctypes)
-    _drop_skip = _drop_skip | _tuple_skip | _mesh_skip | _sa_skip | _local_arr_skip
+    _drop_skip = _drop_skip | _tuple_skip | _mesh_skip | _sa_skip | _local_arr_skip | _struct_tile_skip
     # ``_struct_arg_array_fields``: synthetic label -> (arg label, field
     # path) for every ``wp.array`` field of a struct-typed kernel arg the
     # body reads. The fold rewrites those accesses against the synthetic

@@ -1678,6 +1678,113 @@ def fold_empty_struct_array_fields(
     return new_nodes, skip
 
 
+# ---------------------------------------------------------------------------
+# Single-element tiles of struct values
+# ---------------------------------------------------------------------------
+# ``wp.tile_reduce(fn, wp.tile(pick))[0]`` with a ``@wp.struct`` value
+# (mujoco_warp's flex contact sampling reduces a pick struct over the block
+# with a tie-breaking user function). Where a block runs as one thread (every
+# Metal launch outside the cooperative lowering, and CPU), ``wp.tile(s)`` is a
+# one-element tile: the reduce returns that element without calling ``fn`` and
+# the extract reads it back. Struct locals are split per field, so there is no
+# tile storage to give them; the chain lowers to whole-struct copies instead.
+
+_STRUCT_TILE_CTYPE_PAT = re.compile(r"^wp::tile_(?:register|shared)_t<\s*(?P<elem>[A-Za-z_]\w*)\s*,")
+_STRUCT_TILE_SUFFIX = "__st"
+
+
+def fold_struct_element_tiles(
+    nodes: list[Node],
+    adj,
+    struct_locals: dict[str, object],
+    var_ctypes: dict[str, str],
+    coop: bool,
+) -> tuple[list[Node], set[str], dict[str, str]]:
+    """Lower one-element tiles of struct values to struct locals.
+
+    Returns ``(nodes, skip_decls, new_var_ctypes)``; the struct local that
+    replaces a tile ``T`` is ``T__st``, added to ``struct_locals``.
+    """
+    from warp._src.codegen import Struct  # noqa: PLC0415
+    from warp._src.codegen_metal import MetalCodegenError, _split_top_level_args  # noqa: PLC0415
+    from warp._src.codegen_metal_tiles import full_tile_shape  # noqa: PLC0415
+
+    types: dict[str, object] = {str(v.label): v.type for v in adj.variables if isinstance(v.type, Struct)}
+    types.update({k: v for k, v in struct_locals.items() if isinstance(v, Struct)})
+    if not types:
+        return nodes, set(), {}
+    struct_names = set()
+    for st in types.values():
+        struct_names.update(n for n in (getattr(st, "native_name", None), getattr(st, "key", None)) if n)
+    ctypes = {**{str(v.label): v.ctype() for v in adj.variables}, **var_ctypes}
+    tiles: dict[str, str] = {}
+    for label, ct in ctypes.items():
+        m = _STRUCT_TILE_CTYPE_PAT.match(ct or "")
+        if m and m.group("elem") in struct_names:
+            tiles[label] = ct
+    if not tiles:
+        return nodes, set(), {}
+
+    def fail(why: str, raw: str) -> Exception:
+        return MetalCodegenError(
+            f"Kernel {adj.fun_name!r}: tile of struct elements: {why} on Metal (statement: {raw.strip()!r})"
+        )
+
+    tile_type: dict[str, object] = {}
+    new_ctypes: dict[str, str] = {}
+
+    def bind(label: str, st, raw: str) -> str:
+        shape = full_tile_shape(tiles[label])
+        n = 1
+        for d in shape or (0,):
+            n *= d
+        if n != 1:
+            raise fail("only one-element tiles are supported", raw)
+        if coop:
+            raise fail("not supported in a block-cooperative kernel", raw)
+        prev = tile_type.setdefault(label, st)
+        if prev is not st:
+            raise fail("element type changes", raw)
+        new = f"{label}{_STRUCT_TILE_SUFFIX}"
+        struct_locals[new] = st
+        new_ctypes[new] = getattr(st, "native_name", "") or ""
+        return new
+
+    def rewrite(n: Node) -> list[Node]:
+        if isinstance(n, (Comment, Empty, Pragma)):
+            return [n]
+        raw = n.raw
+        if isinstance(n, _RawLine):
+            m = _DECL_PAT.match(raw)
+            if m and m.group("label") in tiles:
+                return []
+        m = _ASSIGN_CALL_PAT.match(raw)
+        if m:
+            fn, lhs, indent = m.group("fn"), m.group("lhs"), m.group("indent")
+            args = [x.strip() for x in _split_top_level_args(m.group("args"))]
+            labels = [a[4:] if a.startswith("var_") else "" for a in args]
+            if fn == "tile" and lhs in tiles and len(args) == 1:
+                st = types.get(labels[0])
+                if st is None:
+                    raise fail("the element is not a struct local", raw)
+                return _to_nodes([f"{indent}var_{bind(lhs, st, raw)} = {args[0]};"])
+            if fn == "tile_reduce" and lhs in tiles and len(args) == 2 and labels[1] in tile_type:
+                # one element: the result is that element, ``fn`` is not called
+                src = f"{labels[1]}{_STRUCT_TILE_SUFFIX}"
+                return _to_nodes([f"{indent}var_{bind(lhs, tile_type[labels[1]], raw)} = var_{src};"])
+            if fn in ("tile_extract", "untile") and args and labels[0] in tile_type and lhs not in tiles:
+                if types.get(lhs) is not tile_type[labels[0]]:
+                    raise fail("the extracted value is not a struct local of the element type", raw)
+                return _to_nodes([f"{indent}var_{lhs} = var_{labels[0]}{_STRUCT_TILE_SUFFIX};"])
+        for tok in _VAR_TOKEN_PAT.finditer(raw):
+            if tok.group(1) in tiles:
+                raise fail("unsupported operation", raw)
+        return [n]
+
+    new_nodes = _map_leaves(nodes, rewrite)
+    return new_nodes, set(tiles), new_ctypes
+
+
 def fold_array_copy_aliases(nodes: list[Node], adj, var_ctypes: dict[str, str]) -> tuple[list[Node], set[str]]:
     """Alias array locals that are plain copies of another array.
 

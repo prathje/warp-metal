@@ -7,7 +7,9 @@
   to array fields of the same struct that are assigned (``Geom.vert`` of a
   mesh geom vs. a flex element);
 - ``wp.cast`` (bit reinterpretation);
-- ``wp.tile_load_indexed`` of vec elements.
+- ``wp.tile_load_indexed`` of vec elements;
+- ``wp.tile_reduce(fn, wp.tile(struct))`` in a block that runs as one thread;
+- one-element ``wp.tile_load`` / ``wp.tile_store`` of vec elements.
 """
 
 import textwrap
@@ -251,6 +253,140 @@ class TestMetalR16V4Gaps(unittest.TestCase):
             for c, m in zip(res["cpu"], res["metal:0"]):
                 assert np.abs(c).max() > 0.1
                 np.testing.assert_allclose(m, c, rtol=1e-5, atol=1e-5)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_tile_reduce_of_struct_values(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.struct
+            class Pick:
+                dist: float
+                cidx: int
+                elem: wp.vec2i
+
+            @wp.func
+            def pick_max(a: Pick, b: Pick) -> Pick:
+                if b.cidx < 0:
+                    return a
+                if a.cidx < 0:
+                    return b
+                if a.dist > b.dist:
+                    return a
+                if b.dist > a.dist:
+                    return b
+                if a.elem[0] != b.elem[0]:
+                    if a.elem[0] < b.elem[0]:
+                        return a
+                    return b
+                if a.cidx < b.cidx:
+                    return a
+                return b
+
+            @wp.func
+            def mk(d: float, c: int, elem: wp.array[wp.vec2i]) -> Pick:
+                p = Pick()
+                p.dist = d
+                p.cidx = c
+                if c >= 0:
+                    p.elem = elem[c]
+                return p
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def k(dist: wp.array[float], elem: wp.array[wp.vec2i], start: wp.array[int], out: wp.array[int], outd: wp.array[float], cnt: wp.array[int]):
+                g, tid = wp.tid()
+                nthread = wp.block_dim()
+                best = int(-1)
+                bd = float(-1.0e10)
+                n = int(0)
+                for si in range(start[g] + tid, start[g + 1], nthread):
+                    n += 1
+                    if dist[si] > bd:
+                        bd = dist[si]
+                        best = si
+                total = wp.tile_sum(wp.tile(n))[0]
+                pick = wp.tile_reduce(pick_max, wp.tile(mk(bd, best, elem)))[0]
+                sel = wp.tile_reduce(pick_max, wp.tile(mk(-bd, best, elem)))[0].cidx
+                if tid == 0:
+                    out[g] = pick.cidx + sel * 1000
+                    outd[g] = pick.dist
+                    cnt[g] = total
+
+            rng = np.random.default_rng(0)
+            ng = 7
+            sizes = rng.integers(0, 90, ng); sizes[2] = 0
+            start = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int32)
+            N = int(start[-1])
+            dist = rng.integers(0, 6, N).astype(np.float32)  # many ties
+            elem = rng.integers(0, 3, (N, 2)).astype(np.int32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                for bd in (64,):
+                    out = wp.zeros(ng, dtype=int, device=dev); outd = wp.zeros(ng, dtype=float, device=dev); cnt = wp.zeros(ng, dtype=int, device=dev)
+                    wp.launch_tiled(k, dim=ng, inputs=[wp.array(dist, device=dev), wp.array(elem, dtype=wp.vec2i, device=dev), wp.array(start, device=dev)], outputs=[out, outd, cnt], block_dim=bd, device=dev)
+                    res[dev] = (out.numpy(), outd.numpy(), cnt.numpy())
+            for c, m in zip(res["cpu"], res["metal:0"]):
+                np.testing.assert_array_equal(c, m)
+            assert (res["cpu"][2] == sizes).all()
+
+            # explicit lane dims run every lane as its own block on Metal: a cross-lane
+            # reduce must raise there instead of reducing one lane
+            from warp._src.codegen_metal import MetalCodegenError
+            try:
+                out = wp.zeros(ng, dtype=int, device="metal:0"); outd = wp.zeros(ng, dtype=float, device="metal:0")
+                cnt = wp.zeros(ng, dtype=int, device="metal:0")
+                wp.launch(k, dim=(ng, 64), inputs=[wp.array(dist, device="metal:0"), wp.array(elem, dtype=wp.vec2i, device="metal:0"),
+                          wp.array(start, device="metal:0")], outputs=[out, outd, cnt], block_dim=64, device="metal:0")
+                wp.synchronize()
+            except MetalCodegenError:
+                pass
+            else:
+                np.testing.assert_array_equal(out.numpy(), res["cpu"][0])
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_single_element_vec_tile_load_store(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def k(a3: wp.array2d[wp.vec3], a6: wp.array2d[wp.spatial_vector],
+                  o3: wp.array[wp.vec3], o6: wp.array[wp.spatial_vector], p3: wp.array[wp.vec3],
+                  s3: wp.array2d[wp.vec3], s6: wp.array[wp.spatial_vector]):
+                w = wp.tid()
+                t3 = wp.tile_load(a3[w], shape=1, offset=w, bounds_check=True)  # out of range for w >= 3
+                t6 = wp.tile_load(a6[w], shape=1, offset=w, bounds_check=True)
+                u3 = wp.tile_load(a3[w], shape=1, offset=1)
+                o3[w] = t3[0] * 2.0
+                o6[w] = t6[0] * 2.0
+                p3[w] = u3[0]
+                wp.tile_store(s3[w], u3 * 3.0, offset=2)
+                wp.tile_store(s6, t6, offset=w)
+
+            rng = np.random.default_rng(0)
+            n = 5
+            a3 = rng.normal(size=(n, 3, 3)).astype(np.float32)
+            a6 = rng.normal(size=(n, 3, 6)).astype(np.float32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                outs = [wp.zeros(n, dtype=wp.vec3, device=dev), wp.zeros(n, dtype=wp.spatial_vector, device=dev),
+                        wp.zeros(n, dtype=wp.vec3, device=dev), wp.zeros((n, 3), dtype=wp.vec3, device=dev),
+                        wp.zeros(n, dtype=wp.spatial_vector, device=dev)]
+                wp.launch_tiled(k, dim=n, inputs=[wp.array(a3, dtype=wp.vec3, device=dev),
+                                wp.array(a6, dtype=wp.spatial_vector, device=dev)],
+                                outputs=outs, block_dim=1, device=dev)
+                res[dev] = [o.numpy() for o in outs]
+            np.testing.assert_allclose(res["cpu"][2], a3[:, 1], rtol=1e-6)
+            np.testing.assert_allclose(res["cpu"][0][:3], 2.0 * a3[np.arange(3), np.arange(3)], rtol=1e-6)
+            assert not res["cpu"][0][3:].any()
+            for c, m in zip(res["cpu"], res["metal:0"]):
+                assert np.abs(c).max() > 0.1
+                np.testing.assert_allclose(m, c, rtol=1e-6, atol=1e-6)
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
