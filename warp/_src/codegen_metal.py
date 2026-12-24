@@ -19158,6 +19158,13 @@ _ATOMIC_IR_RE = re.compile(
 class MetalDeterministicModeError(MetalCodegenError):
     """A kernel with atomics asks for deterministic execution, which has no Metal lowering."""
 
+    cpu_equivalent = False
+
+
+# Tile operations and block-width queries in kernel IR (``wp::tile_load<..>(``,
+# ``wp::tile(``, ``wp::untile(``, ``wp::block_dim()``).
+_TILE_OR_LANE_IR_RE = re.compile(r"\b(?:wp::)?(?:un)?tile(?:_\w+)?\s*[<(]|\bblock_dim\b")
+
 
 def _requested_deterministic_mode(kernel):
     """Return the ``wp.DeterministicMode`` the kernel's module asks for."""
@@ -19199,12 +19206,18 @@ def _check_deterministic_mode_supported(kernel, adj) -> None:
     if mode == DeterministicMode.NOT_GUARANTEED or mode is None:
         return
     if _ir_matches(adj, _ATOMIC_IR_RE):
-        raise MetalDeterministicModeError(
+        error = MetalDeterministicModeError(
             f"Kernel {adj.fun_name!r} uses atomic operations, and deterministic execution "
             f"(warp.config.deterministic / module option 'deterministic' = {mode!r}) is not supported "
             "on Metal devices. Set it to wp.DeterministicMode.NOT_GUARANTEED for this module, or run "
-            "the kernel on a CPU or CUDA device."
+            "the kernel on a CPU or CUDA device (warp.config.metal_deterministic_cpu_fallback does that "
+            "for kernels without tile operations, outside graph captures)."
         )
+        # A scalar kernel computes the same on the CPU whatever the block
+        # width. A tile kernel does not: the CPU runs it with one-thread
+        # blocks, while the caller sized lanes and strides for this device.
+        error.cpu_equivalent = not _ir_matches(adj, _TILE_OR_LANE_IR_RE)
+        raise error
 
 
 def _check_unsupported_ir_forms(adj) -> None:
@@ -28953,14 +28966,14 @@ def launch_metal_kernel(
                 adj_outputs=adj_outputs,
             )
     except MetalDeterministicModeError as error:
-        if not _deterministic_cpu_fallback_ok(kernel, device):
+        if not (error.cpu_equivalent and _deterministic_cpu_fallback_ok(kernel, device)):
             raise
         from warp._src.logger import log_warning as warn  # noqa: PLC0415
 
         warn(
             f"Kernel '{kernel.key}' uses atomic operations in deterministic mode, which has no Metal "
-            f"lowering; its launches on '{device}' run on the CPU (serially, on the same arrays). Set "
-            "warp.config.metal_deterministic_cpu_fallback = False to raise instead.",
+            f"lowering; its launches on '{device}' run on the CPU (serially, on the same arrays) because "
+            "warp.config.metal_deterministic_cpu_fallback is set.",
             category=UserWarning,
         )
         kernel._metal_deterministic_on_cpu = True
@@ -28975,8 +28988,15 @@ def _deterministic_cpu_fallback_ok(kernel, device) -> bool:
 
     if not (_wp_cfg.metal_deterministic_cpu_fallback and _wp_cfg.metal_native_dispatch):
         return False
-    # A CPU launch is not recorded, so a replayed graph would skip it.
+    # A CPU launch is not recorded, so a replayed graph would skip it. That
+    # holds for ``wp.capture_begin`` and for a recording started on the
+    # dispatcher directly (mujoco_warp's solver-iteration graph). While a
+    # recording is paused, launches run live, and so may this one.
     if device.is_capturing:
+        return False
+    from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
+
+    if get_dispatcher()._record_state is not None:
         return False
     mode = _requested_deterministic_mode(kernel)
     return mode is not None and mode != DeterministicMode.NOT_GUARANTEED
@@ -29004,11 +29024,9 @@ def _launch_deterministic_on_cpu(
         "adj_inputs": list(adj_inputs),
         "adj_outputs": list(adj_outputs),
     }
-    if isinstance(dim, _TiledLaunchDim):
-        # ``wp.launch_tiled`` appended the lane dim; it resolves it again for the CPU.
-        warp.launch_tiled(kernel, dim=list(dim[:-1]), block_dim=dim[-1], **kwargs)
-    else:
-        warp.launch(kernel, dim=dim, block_dim=block_dim, **kwargs)
+    # Only kernels without tile operations get here, so the block width
+    # (and the lane dim ``wp.launch_tiled`` appends) changes nothing.
+    warp.launch(kernel, dim=list(dim) if isinstance(dim, _TiledLaunchDim) else dim, block_dim=block_dim, **kwargs)
 
 
 def _launch_metal_kernel(

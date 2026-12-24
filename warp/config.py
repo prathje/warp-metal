@@ -484,17 +484,21 @@ Initialized from the ``WARP_METAL_PRINT`` environment variable. Does not
 affect CPU or CUDA kernels.
 """
 
-metal_deterministic_cpu_fallback: bool = _env_flag("WARP_METAL_DETERMINISTIC_CPU_FALLBACK", default=True)
+metal_deterministic_cpu_fallback: bool = _env_flag("WARP_METAL_DETERMINISTIC_CPU_FALLBACK")
 """Run kernels that need deterministic atomics on the CPU when launched on a Metal device.
 
 The Metal backend has no deterministic lowering of atomic operations
-(:data:`deterministic`, module option ``"deterministic"``). With this setting
-a launch of such a kernel on a Metal device waits for the device and then runs
-the kernel's CPU build serially on the same arrays (Metal buffers are host
-memory), which is deterministic but slow; a warning is issued once per kernel.
-Set it to ``False`` (``WARP_METAL_DETERMINISTIC_CPU_FALLBACK=0``) to raise
-instead. Kernels without atomics are not affected. The fallback is not
-available during a graph capture or with MLX dispatch, where the launch raises.
+(:data:`deterministic`, module option ``"deterministic"``) and raises a
+``MetalCodegenError`` for such a kernel. With this setting (off by default;
+``WARP_METAL_DETERMINISTIC_CPU_FALLBACK=1``) the launch instead waits for the
+device and runs the kernel's CPU build serially on the same arrays (Metal
+buffers are host memory), which is deterministic but slow; a warning is issued
+once per kernel. Kernels without atomics are not affected.
+
+The launch still raises for kernels that use tile operations or
+:func:`warp.block_dim` (the CPU would run them with a different block width),
+while a graph is being recorded (the CPU launch would not be replayed), and
+with MLX dispatch.
 """
 
 metal_native_dispatch: bool = _env_flag("WARP_METAL_NATIVE_DISPATCH", default=True)

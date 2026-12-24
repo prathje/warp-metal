@@ -108,6 +108,13 @@
   the rewrite, and run `core/example_spin_lock` in the examples test suite on GPU devices.
 - Add `warp/examples/benchmarks/benchmark_examples.py`, which runs every example of the test suite under CPU, Metal
   and Metal-with-fp64-emulation configurations and reports per-step and whole-run timings.
+- Support more Warp constructs on Metal devices: struct locals with unassigned array fields next to assigned
+  ones, `wp.cast()`, `wp.tile_load_indexed()` of vector elements, `wp.tile_reduce()` over a one-element tile of
+  struct values, array variables selected by `wp.where()`, `wp.tile_empty()`, and
+  `wp.tile_cholesky_inplace(..., zero_opposite=False)`.
+- Add `warp.config.metal_deterministic_cpu_fallback` (off by default): kernels with atomic operations in
+  deterministic mode (`warp.config.deterministic`, module option `"deterministic"`), which raise on Metal devices,
+  then run on the CPU on the same arrays with a warning. Tile kernels and launches inside a graph capture still raise.
 
 ### Fixed
 
@@ -188,6 +195,8 @@
   draining the queue for a host memcpy, and binding an array view no longer scans every live buffer. A `warp.fem`
   conjugate-residual iteration went from ~44 ms to ~2 ms of host time (`fem/example_apic_fluid` 23 s to ~1 s per
   frame).
+- Fix `wp.tile_load()` of a one-element tile from an array of `vec2`/`vec3`/`vec4` values on Metal devices, which
+  read one component and broadcast it.
 
 ### Changed
 

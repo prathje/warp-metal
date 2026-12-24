@@ -13,7 +13,7 @@
 - array locals bound in both branches of an ``if`` (array phis);
 - ``wp.tile_empty``;
 - ``wp.tile_cholesky_inplace(..., zero_opposite=False)``;
-- deterministic-mode kernels with atomics (CPU fallback).
+- deterministic-mode kernels with atomics (opt-in CPU fallback).
 """
 
 import textwrap
@@ -632,14 +632,17 @@ class TestMetalR16V4Gaps(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=900)
 
     def test_deterministic_atomics_run_on_cpu(self):
-        # Deterministic mode has no Metal lowering for atomics. Such a kernel
-        # runs on the CPU on the same (Metal) arrays, in wp.tid() order, with
-        # a warning; with the fallback off, and inside a capture, it raises.
+        # Deterministic mode has no Metal lowering for atomics. With
+        # warp.config.metal_deterministic_cpu_fallback such a kernel runs on
+        # the CPU on the same (Metal) arrays, in wp.tid() order, with a warning. It raises with the fallback off, while a graph is
+        # recorded, and for tile kernels (the CPU block width differs).
         snippet = textwrap.dedent(
             """
             import numpy as np
             from warp._src.codegen_metal import MetalCodegenError
 
+            assert not wp.config.metal_deterministic_cpu_fallback  # opt-in
+            wp.config.metal_deterministic_cpu_fallback = True
             OPT = {"enable_backward": False, "deterministic": wp.DeterministicMode.RUN_TO_RUN}
 
             @wp.kernel(module="unique", module_options=OPT)
@@ -685,17 +688,29 @@ class TestMetalR16V4Gaps(unittest.TestCase):
                 wp.launch(k_plain, dim=n, inputs=[x], outputs=[y], device=dev)
                 wp.launch(k, dim=n, inputs=[y, ix], outputs=[out, cnt, slot], device=dev)
                 wp.launch(k_scale, dim=7, inputs=[out], device=dev)
-                o2 = wp.zeros(3, dtype=float, device=dev)
-                wp.launch_tiled(k_tiled, dim=50, inputs=[wp.array(x2, device=dev)], outputs=[o2], block_dim=32,
-                                device=dev)
-                return out.numpy(), cnt.numpy(), slot.numpy(), o2.numpy()
+                return out.numpy(), cnt.numpy(), slot.numpy()
 
             cpu = run("cpu")
             m1 = run("metal:0")
             m2 = run("metal:0")
             # only the kernels with atomics leave the GPU
-            assert k._metal_deterministic_on_cpu and k_tiled._metal_deterministic_on_cpu
+            assert k._metal_deterministic_on_cpu
             assert not hasattr(k_plain, "_metal_deterministic_on_cpu")
+
+            # tile kernels stay refused, launched tiled or with an explicit lane dim
+            o2 = wp.zeros(3, dtype=float, device="metal:0")
+            x2m = wp.array(x2, device="metal:0")
+            for tiled in (True, False):
+                raised = False
+                try:
+                    if tiled:
+                        wp.launch_tiled(k_tiled, dim=50, inputs=[x2m], outputs=[o2], block_dim=32, device="metal:0")
+                    else:
+                        wp.launch(k_tiled, dim=(50, 32), inputs=[x2m], outputs=[o2], block_dim=32, device="metal:0")
+                except MetalCodegenError:
+                    raised = True
+                assert raised, "a deterministic tile kernel with atomics must raise"
+            assert not o2.numpy().any()
             np.testing.assert_array_equal(cpu[0], ref)
             for m in (m1, m2):
                 for a, b in zip(cpu, m):
@@ -713,6 +728,22 @@ class TestMetalR16V4Gaps(unittest.TestCase):
             except MetalCodegenError:
                 raised = True
             assert raised, "deterministic atomics inside a capture must raise"
+
+            # the same for a recording started on the dispatcher (mujoco_warp's solver graph)
+            from warp._src.metal_dispatch import get_dispatcher
+            disp = get_dispatcher()
+            wp.synchronize_device("metal:0")
+            disp.begin_record(max_commands=16, signature="r16_det")
+            raised = False
+            try:
+                wp.launch(k, dim=n, inputs=[x, ix], outputs=[out, cnt, slot], device="metal:0")
+            except MetalCodegenError:
+                raised = True
+            finally:
+                disp.end_record()
+            assert raised, "deterministic atomics inside a dispatcher recording must raise"
+            wp.synchronize_device("metal:0")
+            assert not out.numpy().any() and cnt.numpy()[0] == 0
 
             wp.config.metal_deterministic_cpu_fallback = False
             raised = False
