@@ -1721,7 +1721,7 @@ _F64_EMU_SCALAR_CONVERSIONS: tuple[tuple[str, str, str], ...] = (
     ),
     ("half", "wp_f64_from(float(x))", "half(float(v))"),
     ("long", "wp_f64_bits(__softfloat64_cvt_i64_to_f64(x, WP_F64_RM))", "__softfloat64_cvt_f64_to_i64(v.bits, 3u)"),
-    ("ulong", "wp_f64_bits(__softfloat64_cvt_u64_to_f64(x, WP_F64_RM))", "ulong(long(v))"),
+    ("ulong", "wp_f64_bits(__softfloat64_cvt_u64_to_f64(x, WP_F64_RM))", "wp_f64_to_u64(v.bits)"),
     ("int", "wp_f64_from(long(x))", "int(long(v))"),
     ("uint", "wp_f64_from(long(x))", "uint(long(v))"),
     ("short", "wp_f64_from(long(x))", "short(long(v))"),
@@ -1776,6 +1776,12 @@ def _f64_emulate_helpers() -> str:
     L.append(soft)
     L.append("// ---- wp_f64: emulated IEEE-754 binary64 (warp.config.metal_fp64 = 'emulate') ----")
     L.append("#define WP_F64_RM 0u  // round-to-nearest-even, as CPU / CUDA")
+    # The library only converts to ``long``, which saturates at 2^63.
+    L.append("inline ulong wp_f64_to_u64(ulong bits) {")
+    L.append("    if (bits < 0x43e0000000000000UL || bits >= 0x43f0000000000000UL)")
+    L.append("        return ulong(__softfloat64_cvt_f64_to_i64(bits, 3u));")
+    L.append("    return ((bits & 0xfffffffffffffUL) | 0x10000000000000UL) << 11;  // [2^63, 2^64)")
+    L.append("}")
     L.append("struct wp_f64 {")
     L.append("    ulong bits;")
     for msl, _to, frm in _F64_EMU_SCALAR_CONVERSIONS:
@@ -11329,7 +11335,12 @@ def _build_kernel_header(source: str) -> str:
         source = source + "\n" + _NATIVE_WP_COMPAT_MSL
     # Emulated doubles first: every struct below may carry ``wp_f64`` members.
     # Ray / parity mesh queries use them for the woop edge refinement.
-    if _F64_EMU_MSL in source or native_wp_compat or _WOOP_CALLER_PAT.search(source):
+    if (
+        _F64_EMU_MSL in source
+        or native_wp_compat
+        or _native_snippets_need_f64(source)
+        or _WOOP_CALLER_PAT.search(source)
+    ):
         parts.append(_f64_emulate_helpers())
         parts.append("#define WP_METAL_SOFTFLOAT64 1")
     for n, scalar in sorted(seen_vec):
@@ -11435,6 +11446,8 @@ def _build_kernel_header(source: str) -> str:
         parts.append(_NOISE_HELPERS)
     if "wp_svd" in source or "wp_qr3" in source or "wp_eig3" in source:
         parts.append(_SVD_HELPERS)
+    if "wp_eig3" in source and (3, 3, _F64_EMU_MSL) in seen_mat:
+        parts.append(_emit_eig3_f64_helpers())
     if (
         "wp_closest_point_edge_edge" in source
         or "wp_adj_closest_point_edge_edge" in source
@@ -13533,6 +13546,60 @@ __attribute__((noinline)) void wp_tile_sort_kv(KP k, VP v, int n) {
     }
 }
 """
+
+# The helpers ``wp_eig3`` is built from, in the order MSL needs them.
+_EIG3_F64_HELPER_NAMES = (
+    "wp_svd_rsqrt",
+    "wp_svd_mult_ab",
+    "wp_svd_mult_atb",
+    "wp_svd_quat_to_mat3",
+    "wp_svd_approx_givens_quat",
+    "wp_svd_jacobi_conjugation",
+    "wp_svd_jacobi_eigenanalysis",
+)
+
+
+def _emit_eig3_f64_helpers() -> str:
+    """``wp_eig3`` on an emulated-double ``mat33`` (``metal_fp64 = "emulate"``).
+
+    Instantiates the float helpers above for ``wp_f64``, with the double
+    config of svd.h (``JACOBI_ITERATIONS = 8``). Every operation is ``+ - * /``
+    or ``sqrt``, so the result is bit-exact with the CPU.
+    """
+    parts: list[str] = []
+    for name in _EIG3_F64_HELPER_NAMES:
+        m = re.search(rf"^inline [\w ]+ {name}\(.*?^\}}\n|^inline [\w ]+ {name}\([^\n]*\}}\n", _SVD_HELPERS, re.M | re.S)
+        if m is None:
+            raise MetalCodegenError(f"MSL codegen: helper {name} not found")
+        body = m.group(0)
+        if name == "wp_svd_jacobi_eigenanalysis":
+            if body.count("i < 4;") != 1:
+                raise MetalCodegenError("MSL codegen: unexpected Jacobi iteration count in the float helper")
+            body = body.replace("i < 4;", "i < 8;")
+        body = re.sub(r"(?<![\w.])(\d+\.\d+)f\b", lambda lit: _f64_lit(lit.group(1)), body)
+        parts.append(re.sub(r"\bfloat\b", _F64_EMU_MSL, body))
+    q = [f"Q.c[{i}]" for i in range(9)]
+    a = [f"A.c[{i}]" for i in range(9)]
+    t = [f"t[{i}]" for i in range(9)]
+    u = [f"u[{i}]" for i in range(9)]
+    mat, vec = f"wp_mat3x3_{_F64_EMU_MSL}", f"wp_vec3_{_F64_EMU_MSL}"
+    parts.append(
+        f"""\
+inline void wp_eig3({mat} A, thread {mat}& Q, thread {vec}& d) {{
+    wp_f64 qV[4], t[9], u[9];
+    wp_f64 s11 = A.c[0], s21 = A.c[3], s22 = A.c[4], s31 = A.c[6], s32 = A.c[7], s33 = A.c[8];
+    wp_svd_jacobi_eigenanalysis(s11, s21, s22, s31, s32, s33, qV);
+    wp_svd_quat_to_mat3(qV, {", ".join(q)});
+    wp_svd_mult_atb({", ".join(q + a + t)});
+    wp_svd_mult_ab({", ".join(t + q + u)});
+    d.c[0] = u[0];
+    d.c[1] = u[4];
+    d.c[2] = u[8];
+}}
+"""
+    )
+    return "".join(parts)
+
 # ``var_X = wp::tile_diag_add(M_tile, diag_vec, out_tile)`` — adds
 # ``diag_vec`` to the diagonal of ``M_tile``, returning the result.
 # The mujoco_warp dense-Euler kernel uses this for ``qM + dt*damping``.
@@ -17285,11 +17352,12 @@ def _native_snippet_value_type(t, what: str, key: str) -> str:
 
     t = {float: float32, int: int32}.get(t, t)
     ctype = t if isinstance(t, str) else Var.type_to_ctype(t)
+    # ``float64`` maps to ``wp_f64`` only under ``metal_fp64 = "emulate"``.
     msl = _SCALAR_CTYPE_TO_MSL.get(ctype)
-    if msl is not None and msl != "wp_f64":
+    if msl is not None:
         return msl
     composite = re.match(r"^wp::(vec_t|mat_t|quat_t|transform_t)\s*<", ctype)
-    if composite is not None and "float64" not in ctype:
+    if composite is not None and ("float64" not in ctype or _fp64_mode() == "emulate"):
         try:
             return _msl_var_type(ctype)
         except MetalCodegenError:
@@ -17309,6 +17377,267 @@ _NATIVE_PTR_DECL_PAT = re.compile(
     r"(?:float|double|half|int|unsigned|uint|short|ushort|char|uchar|long|ulong|bool|"
     r"u?int(?:8|16|32|64)_t))\s*\*\s*(?=[A-Za-z_]\w*\s*[=;,)\[])"
 )
+# MSL has no ``long long``; its ``long`` is 64-bit, like ``long long`` in C++.
+_NATIVE_LONG_LONG_PAT = re.compile(
+    r"\b(?:(?P<u>unsigned)\s+long\s+long(?:\s+int)?|(?:signed\s+)?long\s+long(?P<u2>\s+unsigned)?(?:\s+int)?)\b"
+)
+# GCC / Clang bit-scan builtins used by the CPU branches (mujoco_warp's
+# ``ctz64`` / ``clz64``, Kamino's bit sets). ``l`` and ``ll`` are 64-bit.
+_NATIVE_BIT_BUILTIN_PAT = re.compile(r"\b__builtin_(ctz|clz|popcount|ffs)(ll|l)?(?=\s*\()")
+_NATIVE_BIT_BUILTINS_MSL = """\
+#ifndef WP_METAL_NATIVE_BIT_BUILTINS
+#define WP_METAL_NATIVE_BIT_BUILTINS
+inline int wp_bits_ctz32(uint x) { return int(metal::ctz(x)); }
+inline int wp_bits_ctz64(ulong x) { return int(metal::ctz(x)); }
+inline int wp_bits_clz32(uint x) { return int(metal::clz(x)); }
+inline int wp_bits_clz64(ulong x) { return int(metal::clz(x)); }
+inline int wp_bits_popcount32(uint x) { return int(metal::popcount(x)); }
+inline int wp_bits_popcount64(ulong x) { return int(metal::popcount(x)); }
+inline int wp_bits_ffs32(uint x) { return x == 0u ? 0 : int(metal::ctz(x)) + 1; }
+inline int wp_bits_ffs64(ulong x) { return x == 0ul ? 0 : int(metal::ctz(x)) + 1; }
+#endif
+"""
+
+
+def _native_lower_integer_names(body: str) -> str:
+    """Spell ``long long`` and the bit-scan builtins the MSL way."""
+    body = _NATIVE_LONG_LONG_PAT.sub(lambda m: "ulong" if m.group("u") or m.group("u2") else "long", body)
+    return _NATIVE_BIT_BUILTIN_PAT.sub(lambda m: f"wp_bits_{m.group(1)}{'64' if m.group(2) else '32'}", body)
+
+
+# ``double`` locals in a snippet (Newton's MuJoCo ``_quat_rotate_exact``). MSL
+# has no binary64, and substituting ``float`` would silently drop the precision
+# the author asked for, so ``double`` becomes ``wp_native_f64``: the exact
+# softfloat binary64 of ``wp_f64`` with C++'s implicit conversions. The usual
+# arithmetic conversions hold (``double`` op anything promotes the other side;
+# assigning to ``float`` rounds once), so results are bit-exact with the CPU
+# branch. This is independent of ``warp.config.metal_fp64``, which governs
+# ``float64`` *data*: a snippet's doubles never leave the snippet.
+_NATIVE_F64_MSL = """\
+#ifndef WP_METAL_NATIVE_F64
+#define WP_METAL_NATIVE_F64
+struct wp_native_f64 {
+    wp_f64 v;
+    wp_native_f64() = default;
+    wp_native_f64(wp_f64 x) : v(x) {}
+    operator wp_f64() const { return v; }
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>>
+    wp_native_f64(T x) : v(wp_f64_from(x)) {}
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>>
+    operator T() const { return T(v); }
+};
+#define WP_NATIVE_F64_ARITH(OP) \\
+    inline wp_native_f64 operator OP(wp_native_f64 a, wp_native_f64 b) { return wp_native_f64(a.v OP b.v); } \\
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>> \\
+    inline wp_native_f64 operator OP(wp_native_f64 a, T b) { return wp_native_f64(a.v OP wp_f64_from(b)); } \\
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>> \\
+    inline wp_native_f64 operator OP(T a, wp_native_f64 b) { return wp_native_f64(wp_f64_from(a) OP b.v); } \\
+    inline wp_native_f64 operator OP(wp_native_f64 a, wp_f64 b) { return wp_native_f64(a.v OP b); } \\
+    inline wp_native_f64 operator OP(wp_f64 a, wp_native_f64 b) { return wp_native_f64(a OP b.v); } \\
+    inline thread wp_native_f64& operator OP##=(thread wp_native_f64& a, wp_native_f64 b) { \\
+        a.v = a.v OP b.v; return a; } \\
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>> \\
+    inline thread T& operator OP##=(thread T& a, wp_native_f64 b) { a = T(wp_f64_from(a) OP b.v); return a; }
+WP_NATIVE_F64_ARITH(+)
+WP_NATIVE_F64_ARITH(-)
+WP_NATIVE_F64_ARITH(*)
+WP_NATIVE_F64_ARITH(/)
+#undef WP_NATIVE_F64_ARITH
+#define WP_NATIVE_F64_CMP(OP) \\
+    inline bool operator OP(wp_native_f64 a, wp_native_f64 b) { return a.v OP b.v; } \\
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>> \\
+    inline bool operator OP(wp_native_f64 a, T b) { return a.v OP wp_f64_from(b); } \\
+    template <typename T, typename = metal::enable_if_t<metal::is_arithmetic_v<T>>> \\
+    inline bool operator OP(T a, wp_native_f64 b) { return wp_f64_from(a) OP b.v; } \\
+    inline bool operator OP(wp_native_f64 a, wp_f64 b) { return a.v OP b; } \\
+    inline bool operator OP(wp_f64 a, wp_native_f64 b) { return a OP b.v; }
+WP_NATIVE_F64_CMP(<)
+WP_NATIVE_F64_CMP(<=)
+WP_NATIVE_F64_CMP(>)
+WP_NATIVE_F64_CMP(>=)
+WP_NATIVE_F64_CMP(==)
+WP_NATIVE_F64_CMP(!=)
+#undef WP_NATIVE_F64_CMP
+inline wp_native_f64 operator-(wp_native_f64 a) { return wp_native_f64(-a.v); }
+inline wp_native_f64 operator+(wp_native_f64 a) { return a; }
+inline wp_native_f64 wp_native_f64_lit(ulong bits) { return wp_native_f64(wp_f64_bits(bits)); }
+inline wp_native_f64 wp_native_f64_sqrt(wp_native_f64 a) { return wp_native_f64(metal::sqrt(a.v)); }
+inline wp_native_f64 wp_native_f64_fabs(wp_native_f64 a) { return wp_native_f64(wp_f64_abs(a.v)); }
+inline wp_native_f64 wp_native_f64_floor(wp_native_f64 a) { return wp_native_f64(wp_f64_floor(a.v)); }
+inline wp_native_f64 wp_native_f64_ceil(wp_native_f64 a) { return wp_native_f64(wp_f64_ceil(a.v)); }
+inline wp_native_f64 wp_native_f64_trunc(wp_native_f64 a) { return wp_native_f64(wp_f64_trunc(a.v)); }
+inline wp_native_f64 wp_native_f64_fma(wp_native_f64 a, wp_native_f64 b, wp_native_f64 c) {
+    return wp_native_f64(metal::fma(a.v, b.v, c.v));
+}
+#endif
+"""
+_NATIVE_F64_TYPE = "wp_native_f64"
+# C library functions of ``double`` that softfloat evaluates exactly, and the
+# ones it does not have. The second set raises: MSL would convert the argument
+# to ``float`` and return a single-precision result.
+_NATIVE_F64_EXACT_FUNCS = ("sqrt", "fabs", "floor", "ceil", "trunc", "fma")
+# A free call, qualified by nothing but ``::``: not ``s.floor(``, ``p->floor(``, ``wp::floor(``.
+_NATIVE_FREE_CALL = r"(?<![\w.])(?<!->)(?<!::)(?:::)?"
+_NATIVE_F64_EXACT_CALL_PAT = re.compile(_NATIVE_FREE_CALL + r"(" + "|".join(_NATIVE_F64_EXACT_FUNCS) + r")(?=\s*\()")
+_NATIVE_F64_INEXACT_CALL_PAT = re.compile(
+    _NATIVE_FREE_CALL + r"((?:a?(?:sin|cos|tan)h?|atan2|exp|exp2|expm1|log|log2|log10|log1p|pow|cbrt|hypot|erf|erfc|"
+    r"erfinv|erfcinv|fmod|remainder|round|rint|nearbyint|fmin|fmax|copysign|ldexp|frexp|modf|nextafter|abs|min|max))"
+    r"\s*\("
+)
+# C++ finds ``wp::dot`` & co. through the ``wp::vec3`` arguments; MSL would find its own fused float versions.
+_NATIVE_VEC_CALL_PAT = re.compile(_NATIVE_FREE_CALL + r"(dot|cross|length|normalize)(?=\s*\()")
+_NATIVE_DOUBLE_PAT = re.compile(r"\bdouble\b")
+_NATIVE_COMMENT_PAT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+# Unsuffixed floating literals are ``double`` in C++ but ``float`` in MSL.
+_NATIVE_DOUBLE_LIT_PAT = re.compile(
+    r"(?<![\w.])(?:0[xX][0-9a-fA-F]*\.?[0-9a-fA-F]*[pP][+-]?\d+"
+    r"|(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])"
+)
+_NATIVE_PP_PAT = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$")
+_NATIVE_CUDA_MACRO_PAT = re.compile(
+    r"(?:defined\s*\(\s*(?:__CUDACC__|__CUDA_ARCH__)\s*\)|defined\s+(?:__CUDACC__|__CUDA_ARCH__)\b)"
+)
+
+
+def _native_pp_condition(directive: str, cond: str) -> bool | None:
+    """Value on Metal of a preprocessor condition made only of the CUDA
+    compiler macros (undefined here); None for any other condition."""
+    cond = cond.strip()
+    if directive in ("ifdef", "ifndef"):
+        return directive == "ifndef" if cond in ("__CUDACC__", "__CUDA_ARCH__") else None
+    expr = _NATIVE_CUDA_MACRO_PAT.sub(" False ", cond)
+    expr = expr.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    if re.sub(r"\b(?:False|and|or|not)\b|[\s()]", "", expr):
+        return None
+    try:
+        return bool(eval(expr, {"__builtins__": {}}))  # noqa: S307 - only False/and/or/not/() remain
+    except SyntaxError:
+        return None
+
+
+def _native_active_code(body: str) -> str:
+    """``body`` without comments and without the branches only CUDA compiles.
+
+    Conditions on anything but the CUDA compiler macros are kept as they are,
+    with every branch.
+    """
+    out: list[str] = []
+    # One entry per open conditional: [resolved, taken so far, active now].
+    stack: list[list[bool]] = []
+    # Splice continued lines first, as C++ does: a ``//`` comment ending in a backslash swallows the next line.
+    body = re.sub(r"\\[ \t]*\r?\n", "", body)
+    for line in _NATIVE_COMMENT_PAT.sub(" ", body).split("\n"):
+        m = _NATIVE_PP_PAT.match(line)
+        if m is None:
+            if all(s[2] for s in stack):
+                out.append(line)
+            continue
+        directive, cond = m.group(1), m.group(2)
+        if directive in ("if", "ifdef", "ifndef"):
+            value = _native_pp_condition(directive, cond)
+            stack.append([value is not None, bool(value), value is not False])
+            keep = value is None
+            outer = stack[:-1]
+        elif not stack:
+            raise MetalCodegenError(f"@wp.func_native: unbalanced preprocessor directive {line.strip()!r}")
+        elif stack[-1][0]:
+            top, outer, keep = stack[-1], stack[:-1], False
+            if directive == "endif":
+                stack.pop()
+            elif directive == "else":
+                top[2] = not top[1]
+            elif top[1]:
+                top[2] = False
+            else:
+                value = _native_pp_condition("if", cond)
+                if value is None:
+                    raise MetalCodegenError(
+                        f"@wp.func_native: a snippet using 'double' mixes CUDA macros with {line.strip()!r}, "
+                        "which cannot be resolved on Metal"
+                    )
+                top[1] = top[2] = value
+        else:
+            outer, keep = stack[:-1], True
+            if directive == "endif":
+                stack.pop()
+        if keep and all(s[2] for s in outer):
+            out.append(line)
+    return "\n".join(out)
+
+
+def _native_literal_value(text: str) -> float:
+    return float.fromhex(text) if text[:2].lower() == "0x" else float(text)
+
+
+def _native_has_inexact_literal(code: str) -> bool:
+    """Whether ``code`` has an unsuffixed floating literal that MSL's ``float`` would round."""
+    import ctypes  # noqa: PLC0415
+
+    values = (_native_literal_value(m.group(0)) for m in _NATIVE_DOUBLE_LIT_PAT.finditer(code))
+    return any(ctypes.c_float(v).value != v for v in values)
+
+
+def _native_lower_double(body: str, key: str, f64_signature: bool = False) -> str:
+    """Lower ``double`` arithmetic in a snippet to exact emulated binary64
+    (see ``_NATIVE_F64_MSL``); a snippet whose Metal branch has no ``double``
+    is returned unchanged, unless its signature has emulated ``float64``
+    values (``f64_signature``) or it has an unsuffixed literal ``float``
+    cannot hold (``x * 0.1`` is a double product in C++)."""
+    if not (f64_signature or _NATIVE_DOUBLE_PAT.search(body) or _native_has_inexact_literal(body)):
+        return body
+    active = _native_active_code(body)
+    if not (f64_signature or _NATIVE_DOUBLE_PAT.search(active) or _native_has_inexact_literal(active)):
+        return body
+    if re.search(r"\blong\s+double\b", active):
+        raise MetalCodegenError(f"@wp.func_native {key!r}: 'long double' is not supported on Metal")
+    m = _NATIVE_F64_INEXACT_CALL_PAT.search(active)
+    if m is not None:
+        raise MetalCodegenError(
+            f"@wp.func_native {key!r}: {m.group(1)}() in a snippet that computes in 'double' is not supported on Metal: "
+            "Apple GPUs have no fp64 hardware and Warp emulates only + - * /, comparisons, conversions and "
+            f"{', '.join(_NATIVE_F64_EXACT_FUNCS)} exactly. Call the float version (e.g. sinf) if single precision "
+            "is enough"
+        )
+
+    # Variables and lambdas of the snippet hide the library functions.
+    local = {m.group(1) for m in re.finditer(r"\b(?:auto|double|float|int|bool)\s*&?\s*(\w+)", active)}
+    for m in _NATIVE_F64_EXACT_CALL_PAT.finditer(active):
+        if m.group(1) in local:
+            raise MetalCodegenError(
+                f"@wp.func_native {key!r}: {m.group(1)!r} is a local name and a math function; rename it for Metal"
+            )
+
+    def vec_call(m: re.Match[str]) -> str:
+        name = m.group(1)
+        if name in local:
+            return m.group(0)
+        if name in ("dot", "cross"):
+            return f"wp::{name}"
+        raise MetalCodegenError(
+            f"@wp.func_native {key!r}: {name}() in a snippet that computes in 'double' is not supported on Metal"
+        )
+
+    def literal(m: re.Match[str]) -> str:
+        import struct  # noqa: PLC0415
+
+        value = _native_literal_value(m.group(0))
+        return f"{_NATIVE_F64_TYPE}_lit(0x{struct.unpack('<Q', struct.pack('<d', value))[0]:016x}UL)"
+
+    active = _NATIVE_DOUBLE_LIT_PAT.sub(literal, active)
+    active = _NATIVE_F64_EXACT_CALL_PAT.sub(rf"{_NATIVE_F64_TYPE}_\1", active)
+    active = _NATIVE_VEC_CALL_PAT.sub(vec_call, active)
+    # The emulated type is not a literal type, so neither are its literals.
+    active = re.sub(r"\bconstexpr(?=\s+(?:const\s+)?(?:double|float)\b)", "const", active)
+    return _NATIVE_DOUBLE_PAT.sub(_NATIVE_F64_TYPE, active)
+
+
+def _native_snippets_need_f64(source: str) -> bool:
+    """Whether a kernel calls a native snippet that computes in ``double``."""
+    return any(
+        _NATIVE_F64_TYPE in _NATIVE_SNIPPET_DEFS.get(m.group(1), "") for m in _NATIVE_SNIPPET_REF_PAT.finditer(source)
+    )
+
+
 # MSL view of a ``wp.array`` handed to a native snippet (see
 # ``_native_snippet_call``). Strides are in bytes, as in ``wp::array_t``;
 # Metal binds arrays densely, so they follow from the shape.
@@ -17419,7 +17748,12 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
         f"{fn_overload.native_snippet}|{','.join(params)}|{ret_msl}".encode(), usedforsecurity=False
     ).hexdigest()[:10]
     name = f"{_NATIVE_SNIPPET_PREFIX}{fn_overload.native_func}_{digest}"
-    body = _NATIVE_REINTERPRET_WRITE_PAT.sub(r"reinterpret_cast<thread \1&>\2", fn_overload.native_snippet)
+    # Emulated ``float64`` values behave as C++ ``double`` inside the snippet.
+    f64_signature = any("wp_f64" in p for p in (*params, ret_msl))
+    params = [re.sub(r"^wp_f64 ", f"{_NATIVE_F64_TYPE} ", p) for p in params]
+    ret_msl = _NATIVE_F64_TYPE if ret_msl == "wp_f64" else ret_msl
+    body = _native_lower_integer_names(_native_lower_double(fn_overload.native_snippet, key, f64_signature))
+    body = _NATIVE_REINTERPRET_WRITE_PAT.sub(r"reinterpret_cast<thread \1&>\2", body)
     if array_labels:
         # ``(T*)arr.data + off``: an unqualified pointer is ``thread`` in
         # MSL, so give pointer casts in array-taking snippets the ``device``
@@ -17428,9 +17762,9 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
         body = _NATIVE_PTR_DECL_PAT.sub(r"device \1* ", body)
     body = _NATIVE_REINTERPRET_REF_PAT.sub(r"as_type<\1>(\2)", body)
     body = _NATIVE_GUARDED_SYNC_PAT.sub(lambda m: m.group("body"), body)
-    if _NATIVE_WP_NAME_PAT.search(body):
+    if _NATIVE_WP_NAME_PAT.search(body) or f64_signature or _NATIVE_F64_TYPE in body:
         # Snippets on the native ``wp::`` API (see ``_NATIVE_WP_COMPAT_MSL``)
-        # keep CPU's unfused float arithmetic.
+        # and snippets computing in ``double`` keep CPU's unfused float arithmetic.
         body = "#pragma clang fp contract(off)\n" + body
     _NATIVE_SNIPPET_DEFS[name] = f"inline {ret_msl} {name}({', '.join(params)}) {{\n{body}\n}}"
     call = f"{name}({', '.join(caller_args)})"
@@ -17459,6 +17793,10 @@ def _emit_referenced_user_funcs(source: str) -> str:
         parts.append(_NATIVE_SNIPPET_SHIMS)
         if any(_NATIVE_WP_NAME_PAT.search(_NATIVE_SNIPPET_DEFS[n]) for n in native):
             parts.append(_NATIVE_WP_COMPAT_MSL)
+        if any("wp_bits_" in _NATIVE_SNIPPET_DEFS[n] for n in native):
+            parts.append(_NATIVE_BIT_BUILTINS_MSL)
+        if any(_NATIVE_F64_TYPE in _NATIVE_SNIPPET_DEFS[n] for n in native):
+            parts.append(_NATIVE_F64_MSL)
         parts.append(_NATIVE_ARRAY_VIEW_MSL)
         parts.extend(_NATIVE_SNIPPET_DEFS[n] for n in native)
     return "\n".join(parts) + "\n"
@@ -24190,7 +24528,9 @@ def _codegen_source_hash() -> str:
         import warp._src.codegen_metal_locals as _locals_mod  # noqa: PLC0415
 
         h = hashlib.sha256()
+        native_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "native")
         for mod_file in (
+            os.path.join(native_dir, "metal", "softfloat64.metal"),
             __file__,
             _ast_mod.__file__,
             _mtiles.__file__,

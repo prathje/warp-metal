@@ -307,6 +307,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestMetalUnrollGuardRule,
     )
     from warp.tests.test_metal_r16_v4gaps import TestMetalR16V4Gaps
+    from warp.tests.test_metal_r16_mjnative import TestMetalNativeDouble, TestMetalNativeDoubleRules
     from warp.tests.test_metal_runtime import TestMetalRuntime, TestMetalRuntimeSubprocess
     from warp.tests.test_metal_tiles_ext import (
         TestMetalMeshWinding,
@@ -586,6 +587,8 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestMetalTileCholPrivateArrays,
         TestMetalTransposeOfViews,
         TestMetalUnrollGuardRule,
+        TestMetalNativeDouble,
+        TestMetalNativeDoubleRules,
         TestMetalR8BsrTranspose,
         TestMetalR8InternalLaunchesOffTape,
         TestMetalR8TileAdjointEdge,
