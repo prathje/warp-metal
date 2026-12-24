@@ -27671,9 +27671,17 @@ _COMPARE_EQ_PAT = re.compile(r"^var_(\w+)\s*=\s*\(\s*(\w+)\s*==\s*(\w+)\s*\);$")
 _JUMP_PAT = re.compile(r"\bgoto\s+(\w+)\s*;|\breturn\b")
 _LEADER_CALL_PAT = re.compile(r"^(var_\w+)\s*=\s*wp::(where|extract)\(([^()]*)\);$")
 _SCATTER_MASKED_PAT = re.compile(r"^wp::tile_scatter_masked\(([^()]*)\);$")
-# ``p = &(s.f)`` / ``p = &(q->f)`` / ``p = wp::indexref(&v, i)``: a pointer into a local.
-_LOCAL_POINTER_PAT = re.compile(r"^(var_\w+)\s*=\s*(?:&\(\s*|wp::indexref\(\s*&?\(?\s*)(var_\w+)")
-_LOCAL_WRITE_PAT = re.compile(r"^(?:(var_\w+)\s*=[^=]|wp::\w+(?:<[^()]*>)?\(\s*&?\(?\s*(var_\w+))")
+# ``p = &(s.f)`` / ``p = &(q->f)`` / ``p = wp::indexref(&v, i)`` / ``p = wp::address(a, i)``: a
+# pointer into a local (the last one into a fixed-size array).
+_LOCAL_POINTER_PAT = re.compile(r"^(var_\w+)\s*=\s*(?:&\(\s*|wp::(?:indexref|address)\(\s*&?\(?\s*)(var_\w+)")
+_LOCAL_ASSIGN_PAT = re.compile(r"^(var_\w+)\s*=[^=]")
+# A call that changes its first argument: a statement without result, or an
+# atomic / random number generator that also returns a value.
+_LOCAL_CHANGE_PAT = re.compile(
+    r"^(?:wp::\w+|(?:var_\w+\s*=\s*)wp::(?:atomic_\w+|rand[iufn]|sample_\w+|random_\w+|poisson))"
+    r"(?:<[^()]*>)?\(\s*&?\(?\s*(var_\w+)"
+)
+_USER_CALL_PAT = re.compile(r"(?<![\w:.>])([A-Za-z_]\w*)\s*\(")
 
 
 def _lane_strides_blocks(adj) -> bool:
@@ -27687,7 +27695,10 @@ def _lane_strides_blocks(adj) -> bool:
     loop or guard. A value picked by ``if lane == 0:`` may only be scattered
     into a tile by lane 0 (``wp.tile_scatter_masked(t, i, v, lane == 0)``),
     and no local changed inside a guard or strided loop may be read outside
-    it: it differs between lanes. Any other use, above all index arithmetic like
+    it, nor carried from one iteration of a strided loop to the next: it
+    differs between lanes. The one exception is the partial result of a tile
+    reduction (``s += x[i]`` in the loop, ``wp.tile_sum(wp.tile(s))`` after
+    it, see ``_lane_reductions``). Any other use, above all index arithmetic like
     ``block * wp.block_dim() + lane``, needs the real lanes. A conservative
     single pass over the forward IR: whatever it does not recognise is False.
     """
@@ -27703,6 +27714,7 @@ def _lane_strides_blocks(adj) -> bool:
             _ir_matches(func_adj, _BLOCK_DIM_IR_PAT) or _ir_matches(func_adj, re.compile(r"\bbuiltin_tid\d?d?\s*\("))
         ):
             return False
+    atomic_funcs = _atomic_user_functions(adj)
     const = {f"var_{v.label}": v.constant for v in adj.variables if v.constant is not None}
     text = "\n".join(lines)
     # Kinds: lane (plus a uniform offset) / width / last lane / one-lane guard
@@ -27714,6 +27726,7 @@ def _lane_strides_blocks(adj) -> bool:
     # Guards and strided loops open at each line, named by their first line.
     lane_regions: list[tuple[int, ...]] = []
     open_at: list[int] = []
+    strided_at: set[int] = set()
     pending: str | None = None
     for i, ln in enumerate(lines):
         del open_at[len(regions) :]
@@ -27732,6 +27745,8 @@ def _lane_strides_blocks(adj) -> bool:
             label = f"end_{m.group(1)}"
             nxt = re.search(r"iter_cmp\((var_\w+)\)", lines[i + 1]) if i + 1 < len(lines) else None
             strided = nxt is not None and kind.get(nxt.group(1)) == "range"
+            if strided:
+                strided_at.add(i)
             regions.append(("strided" if strided else "", label))
             pending = label
             continue
@@ -27774,14 +27789,24 @@ def _lane_strides_blocks(adj) -> bool:
                 return False
             regions.append(("", None))
             continue
-        if _SCALAR_ATOMIC_IR_PAT.search(ln) and not any(r[0] for r in regions):
+        if not any(r[0] for r in regions) and (
+            _SCALAR_ATOMIC_IR_PAT.search(ln) or not atomic_funcs.isdisjoint(_USER_CALL_PAT.findall(ln))
+        ):
             return False
         if not used:
             continue
         m = _RANGE_CALL_PAT.match(ln)
         if m is not None:
             args = [a.strip() for a in m.group(2).split(",")]
-            if len(args) != 3 or [kind.get(a) for a in args] [1:] != [None, "width"] or kind.get(args[0]) not in ("lane", "lane_offset"):
+            if (
+                len(args) != 3
+                or [kind.get(a) for a in args[1:]] != [None, "width"]
+                or kind.get(args[0])
+                not in (
+                    "lane",
+                    "lane_offset",
+                )
+            ):
                 return False
             kind[f"var_{m.group(1)}"] = "range"
             continue
@@ -27833,41 +27858,176 @@ def _lane_strides_blocks(adj) -> bool:
                 continue
         return False
     leaders = {name for name, k in kind.items() if k == "leader"}
-    return not _locals_leave_lane_regions(lines, lane_regions, adj, leaders)
+    reductions = _lane_reductions(lines, lane_regions, strided_at, const)
+    # Any other ``wp.tile(x)`` holds one lane here and every lane of the block on CUDA.
+    if any(m.group(2) not in reductions for m in _TILE_BUILTIN_TILE_PAT.finditer(text)):
+        return False
+    return not _locals_leave_lane_regions(lines, lane_regions, strided_at, adj, leaders, reductions)
+
+
+def _atomic_user_functions(adj) -> set[str]:
+    """Native names of the functions ``adj`` calls that run scalar atomics, directly or not."""
+    names = set()
+    for func in getattr(adj, "called_user_functions", None) or ():
+        func_adj = getattr(func, "adj", None)
+        if "atomic" in (getattr(func, "native_snippet", None) or "") or (
+            func_adj is not None and (_ir_matches(func_adj, _SCALAR_ATOMIC_IR_PAT) or _atomic_user_functions(func_adj))
+        ):
+            names.add(func.native_func)
+    return names
+
+
+_REDUCE_STEP_PAT = re.compile(r"^(var_\w+)\s*=\s*wp::(add|sub|max|min|where)\(([^()]*)\);$")
+_REDUCE_ASSIGN_PAT = re.compile(r"^wp::(assign|add_inplace)\((var_\w+),\s*(var_\w+)\);$")
+_REDUCE_SCALE_PAT = re.compile(r"^(var_\w+)\s*=\s*wp::(copy|neg|mul|div)\(([^()]*)\);$")
+_REDUCE_TILE_PAT = re.compile(
+    r"^var_\w+\s*=\s*wp::(?:tile_(sum|max|min)|tile_reduce\(wp::(add|max|min),)\s*\(?\s*(var_\w+)\);$"
+)
+_ZERO_INIT_PAT = re.compile(
+    r"^(var_\w+)\s*=\s*wp::(?:copy|float|int|u?int\d+|float\d+|(?:vec|mat)_t<[^()]*>)\(([^()]*)\);$"
+)
+
+
+def _lane_reductions(
+    lines: list[str], lane_regions: list[tuple[int, ...]], strided_at: set[int], const: dict[str, object]
+) -> set[str]:
+    """Labels of the partial results of tile reductions over lane-strided loops.
+
+    ``s = 0.0``, ``s += x[i]`` in ``range(lane, n, wp.block_dim())`` loops and
+    ``wp.tile_sum(wp.tile(s * a))`` after them: each lane holds a part of the
+    sum, lane 0 alone holds all of it, and the reduction gives the same total.
+    ``max`` / ``min`` work alike and need no neutral start value. Every
+    mention of ``s`` and of the values made from it has to have one of these
+    forms, so that nothing sees the partial values themselves.
+    """
+
+    def is_zero(name: str, depth: int = 0) -> bool:
+        if name in const:
+            return not isinstance(const[name], bool) and const[name] == 0
+        defs = [ln for ln in lines if re.match(rf"^(?:{name}\s*=[^=]|wp::\w+\(\s*{name}\b)", ln)]
+        m = _ZERO_INIT_PAT.match(defs[0]) if len(defs) == 1 and depth < 8 else None
+        return m is not None and all(is_zero(a.strip(), depth + 1) for a in m.group(2).split(",") if a.strip())
+
+    def family_of(s: str) -> set[str] | None:
+        """``s`` and every value made from it, ``None`` if one is used in another way."""
+        steps, results, tiles, ops = {s}, {s}, set(), set()
+        starts: list[str] = []
+        done: set[int] = set()
+        size = 0
+        while size != len(steps) + len(results) + len(tiles):
+            size = len(steps) + len(results) + len(tiles)
+            for i, ln in enumerate(lines):
+                used = set(re.findall(r"\bvar_\w+", ln)) & (steps | results | tiles)
+                if not used or i in done:
+                    continue
+                done.add(i)
+                regions = lane_regions[i]
+                if regions:
+                    if len(regions) > 1 or regions[0] not in strided_at or used - steps:
+                        return None
+                    m = _REDUCE_STEP_PAT.match(ln)
+                    if m is not None:
+                        op, args = m.group(2), [a.strip() for a in m.group(3).split(",")]
+                        mine = [a in steps for a in args]
+                        if op == "where" and mine == [False, True, True]:
+                            pass
+                        elif op == "sub" and mine == [True, False]:
+                            ops.add("sum")
+                        elif op in ("add", "max", "min") and sorted(mine) == [False, True]:
+                            ops.add("sum" if op == "add" else op)
+                        else:
+                            return None
+                        steps.add(m.group(1))
+                        continue
+                    m = _REDUCE_ASSIGN_PAT.match(ln)
+                    if m is None or m.group(2) != s or (m.group(1) == "assign") != (m.group(3) in steps):
+                        return None
+                    if m.group(1) == "add_inplace":
+                        ops.add("sum")
+                    continue
+                if used - results - tiles:
+                    return None
+                m = re.match(rf"^(?:{s}\s*=[^=]|wp::assign\({s},)(.*)$", ln)
+                if m is not None:
+                    if used != {s} or re.search(rf"\b{s}\b", m.group(1)):
+                        return None
+                    starts.append(ln)
+                    continue
+                m = _REDUCE_SCALE_PAT.match(ln)
+                if m is not None:
+                    args = [a.strip() for a in m.group(3).split(",")]
+                    mine = [a in results for a in args]
+                    if mine.count(True) != 1 or (m.group(2) == "div" and not mine[0]):
+                        return None
+                    if m.group(2) != "copy":
+                        ops.add("sum")
+                    results.add(m.group(1))
+                    continue
+                m = _TILE_BUILTIN_TILE_PAT.match(ln)
+                if m is not None and ln.endswith(";"):
+                    tiles.add(f"var_{m.group(1)}")
+                    continue
+                m = _REDUCE_TILE_PAT.match(ln)
+                if m is None or m.group(3) not in tiles:
+                    return None
+                ops.add((m.group(1) or m.group(2)).replace("add", "sum"))
+        if not tiles or len(ops) != 1 or (ops == {"sum"} and not all(map(starts_at_zero, starts))):
+            return None
+        return steps | results | tiles
+
+    def starts_at_zero(ln: str) -> bool:
+        m = _REDUCE_ASSIGN_PAT.match(ln)
+        if m is not None:
+            return is_zero(m.group(3))
+        m = _ZERO_INIT_PAT.match(ln)
+        return m is not None and all(is_zero(a.strip()) for a in m.group(2).split(",") if a.strip())
+
+    found: set[str] = set()
+    for s in {m.group(2) for i, ln in enumerate(lines) if lane_regions[i] and (m := _REDUCE_ASSIGN_PAT.match(ln))}:
+        family = family_of(s) or ()
+        found |= {name[len("var_") :] for name in family}
+    return found
 
 
 def _locals_leave_lane_regions(
-    lines: list[str], lane_regions: list[tuple[int, ...]], adj, leaders: set[str]
+    lines: list[str],
+    lane_regions: list[tuple[int, ...]],
+    strided_at: set[int],
+    adj,
+    leaders: set[str],
+    reductions: set[str],
 ) -> bool:
     """Whether a local written in a lane guard or strided loop is used outside of it.
 
-    ``lane_regions[i]`` are the guards and strided loops open at line ``i``.
-    (Re)initializations are no use, nor is the merge after a guard that
-    defines one of ``leaders``; arrays and tiles are shared by the block and
-    skipped.
+    ``lane_regions[i]`` are the guards and strided loops open at line ``i``,
+    ``strided_at`` those that are loops: a local that is read there before it
+    is set again carries a value from an iteration that another lane runs, so
+    it is refused as well. (Re)initializations are no use, nor is the merge
+    after a guard that defines one of ``leaders``; arrays and tiles are shared
+    by the block and skipped, and so are the partial results ``reductions``
+    (labels).
     """
-    shared = {
+    shared = {f"var_{label}" for label in reductions}
+    shared |= {
         f"var_{v.label}"
         for v in (*adj.variables, *adj.args)
         if v.ctype().startswith(("wp::array_t", "wp::indexedarray", "wp::tile_"))
     }
     points_into: dict[str, str] = {}
-    writes: list[tuple[int, str]] = []
+    writes: dict[tuple[str, int], int] = {}  # (local, innermost region) -> a line that writes it
     for i, ln in enumerate(lines):
         m = _LOCAL_POINTER_PAT.match(ln)
         if m is not None:
             points_into[m.group(1)] = points_into.get(m.group(2), m.group(2))
         if not lane_regions[i]:
             continue
-        m = _LOCAL_WRITE_PAT.match(ln)
-        if m is not None:
-            name = m.group(1) or m.group(2)
-            writes.append((i, name))
-            if name in points_into:
-                writes.append((i, points_into[name]))
-    for i, name in writes:
-        if name in shared:
-            continue
+        for pat in (_LOCAL_ASSIGN_PAT, _LOCAL_CHANGE_PAT):
+            m = pat.match(ln)
+            if m is not None:
+                for name in {m.group(1), points_into.get(m.group(1), "") if pat is _LOCAL_CHANGE_PAT else ""}:
+                    if name and name not in shared:
+                        writes[name, lane_regions[i][-1]] = i
+    for (name, _region), i in writes.items():
         mention = re.compile(rf"\b{name}\b")
         init = re.compile(rf"^(?:{name}\s*=|wp::assign\(\s*{name}\s*,)(?!.*\b{name}\b)")
         for j, ln in enumerate(lines):
@@ -27875,6 +28035,10 @@ def _locals_leave_lane_regions(
                 continue
             m = _LEADER_CALL_PAT.match(ln)
             if m is None or m.group(1) not in leaders:
+                return True
+        for loop in strided_at.intersection(lane_regions[i]):
+            first = next(ln for j, ln in enumerate(lines) if loop in lane_regions[j] and mention.search(ln))
+            if not init.match(first):
                 return True
     return False
 
