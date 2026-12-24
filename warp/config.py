@@ -484,6 +484,19 @@ Initialized from the ``WARP_METAL_PRINT`` environment variable. Does not
 affect CPU or CUDA kernels.
 """
 
+metal_deterministic_cpu_fallback: bool = _env_flag("WARP_METAL_DETERMINISTIC_CPU_FALLBACK", default=True)
+"""Run kernels that need deterministic atomics on the CPU when launched on a Metal device.
+
+The Metal backend has no deterministic lowering of atomic operations
+(:data:`deterministic`, module option ``"deterministic"``). With this setting
+a launch of such a kernel on a Metal device waits for the device and then runs
+the kernel's CPU build serially on the same arrays (Metal buffers are host
+memory), which is deterministic but slow; a warning is issued once per kernel.
+Set it to ``False`` (``WARP_METAL_DETERMINISTIC_CPU_FALLBACK=0``) to raise
+instead. Kernels without atomics are not affected. The fallback is not
+available during a graph capture or with MLX dispatch, where the launch raises.
+"""
+
 metal_native_dispatch: bool = _env_flag("WARP_METAL_NATIVE_DISPATCH", default=True)
 """Route Metal launches through Apple's Metal API directly instead of MLX.
 

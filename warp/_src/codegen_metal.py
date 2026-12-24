@@ -19155,6 +19155,10 @@ _ATOMIC_IR_RE = re.compile(
 )
 
 
+class MetalDeterministicModeError(MetalCodegenError):
+    """A kernel with atomics asks for deterministic execution, which has no Metal lowering."""
+
+
 def _requested_deterministic_mode(kernel):
     """Return the ``wp.DeterministicMode`` the kernel's module asks for."""
     module = getattr(kernel, "module", None)
@@ -19195,7 +19199,7 @@ def _check_deterministic_mode_supported(kernel, adj) -> None:
     if mode == DeterministicMode.NOT_GUARANTEED or mode is None:
         return
     if _ir_matches(adj, _ATOMIC_IR_RE):
-        raise MetalCodegenError(
+        raise MetalDeterministicModeError(
             f"Kernel {adj.fun_name!r} uses atomic operations, and deterministic execution "
             f"(warp.config.deterministic / module option 'deterministic' = {mode!r}) is not supported "
             "on Metal devices. Set it to wp.DeterministicMode.NOT_GUARANTEED for this module, or run "
@@ -28932,18 +28936,79 @@ def launch_metal_kernel(
     # arguments only for a non-empty launch.
     if all(int(d) > 0 for d in ((dim,) if isinstance(dim, int) else dim)):
         _validate_metal_array_args(kernel, inputs, outputs)
-    with _kernel_fp64_mode(kernel):
-        return _launch_metal_kernel(
-            kernel,
-            dim,
-            inputs,
-            outputs,
-            device,
-            block_dim=block_dim,
-            adjoint=adjoint,
-            adj_inputs=adj_inputs,
-            adj_outputs=adj_outputs,
+    launch_args = (kernel, dim, inputs, outputs, device, block_dim, adjoint, adj_inputs, adj_outputs)
+    if getattr(kernel, "_metal_deterministic_on_cpu", False) and _deterministic_cpu_fallback_ok(kernel, device):
+        return _launch_deterministic_on_cpu(*launch_args)
+    try:
+        with _kernel_fp64_mode(kernel):
+            return _launch_metal_kernel(
+                kernel,
+                dim,
+                inputs,
+                outputs,
+                device,
+                block_dim=block_dim,
+                adjoint=adjoint,
+                adj_inputs=adj_inputs,
+                adj_outputs=adj_outputs,
+            )
+    except MetalDeterministicModeError as error:
+        if not _deterministic_cpu_fallback_ok(kernel, device):
+            raise
+        from warp._src.logger import log_warning as warn  # noqa: PLC0415
+
+        warn(
+            f"Kernel '{kernel.key}' uses atomic operations in deterministic mode, which has no Metal "
+            f"lowering; its launches on '{device}' run on the CPU (serially, on the same arrays). Set "
+            "warp.config.metal_deterministic_cpu_fallback = False to raise instead.",
+            category=UserWarning,
         )
+        kernel._metal_deterministic_on_cpu = True
+        del error
+    return _launch_deterministic_on_cpu(*launch_args)
+
+
+def _deterministic_cpu_fallback_ok(kernel, device) -> bool:
+    """Whether a deterministic-mode launch of ``kernel`` may run on the CPU instead (see
+    :data:`warp.config.metal_deterministic_cpu_fallback`)."""
+    import warp.config as _wp_cfg  # noqa: PLC0415
+
+    if not (_wp_cfg.metal_deterministic_cpu_fallback and _wp_cfg.metal_native_dispatch):
+        return False
+    # A CPU launch is not recorded, so a replayed graph would skip it.
+    if device.is_capturing:
+        return False
+    mode = _requested_deterministic_mode(kernel)
+    return mode is not None and mode != DeterministicMode.NOT_GUARANTEED
+
+
+def _launch_deterministic_on_cpu(
+    kernel, dim, inputs, outputs, device, block_dim, adjoint, adj_inputs, adj_outputs
+) -> None:
+    """Run one launch of a deterministic-mode kernel with atomics on the CPU.
+
+    Natively dispatched Metal arrays live in shared ``MTLBuffer`` storage, so
+    the CPU build of the kernel reads and writes them in place. The CPU runs
+    the launch serially in ``wp.tid()`` order, which is run-to-run
+    deterministic. Pending Metal work is waited for first; the CPU launch
+    is synchronous, so later Metal launches see its writes.
+    """
+    import warp  # noqa: PLC0415
+
+    warp.synchronize_device(device)
+    kwargs = {
+        "inputs": list(inputs),
+        "outputs": list(outputs),
+        "device": "cpu",
+        "adjoint": adjoint,
+        "adj_inputs": list(adj_inputs),
+        "adj_outputs": list(adj_outputs),
+    }
+    if isinstance(dim, _TiledLaunchDim):
+        # ``wp.launch_tiled`` appended the lane dim; it resolves it again for the CPU.
+        warp.launch_tiled(kernel, dim=list(dim[:-1]), block_dim=dim[-1], **kwargs)
+    else:
+        warp.launch(kernel, dim=dim, block_dim=block_dim, **kwargs)
 
 
 def _launch_metal_kernel(
