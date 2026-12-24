@@ -366,6 +366,12 @@ def _analyze_tokens(text_lines: list[str], ref_funcs: set[str], helper_ref_pos: 
             continue
         if code.lstrip().startswith("#"):
             raise _Bail("preprocessor")
+        if "threadgroup_barrier(" in code:
+            # Lanes of a block working together on threadgroup memory (a
+            # resident tile, the lanes' copy of a lane-value tile): the
+            # stores go through expressions on the arena pointer, which the
+            # write analysis below does not follow.
+            raise _Bail("threadgroup barrier")
         d = _match_decl(code)
         if d is not None:
             if "threadgroup" in d[0].split():

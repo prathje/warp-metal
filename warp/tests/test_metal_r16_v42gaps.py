@@ -219,10 +219,18 @@ class TestMetalR16V42Gaps(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=180)
 
     def test_block_kernel_cholesky_in_func(self):
+        self._block_kernel_cholesky_in_func("")
+
+    def test_block_kernel_cholesky_in_outlined_func(self):
+        # The function works on threadgroup memory with the other lanes and
+        # stays in the kernel when every eligible @wp.func is outlined.
+        self._block_kernel_cholesky_in_func('wp.config.metal_outline_funcs = "all"')
+
+    def _block_kernel_cholesky_in_func(self, setup):
         # The shape of mujoco_warp's Newton megakernel: lanes update H and the
         # gradient with atomics, then a @wp.func factors a tile of H in place,
         # solves and reduces. N = 40: private tiles of more than 32 elements.
-        snippet = textwrap.dedent(
+        snippet = setup + textwrap.dedent(
             """
             import numpy as np
 
