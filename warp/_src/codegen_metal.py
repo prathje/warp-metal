@@ -8591,17 +8591,15 @@ def _emit_tile_struct(rows: int, cols: int, msl_scalar: str) -> str:
     # superlinear in the number of branches: a single 16x32 load takes 5 s, a
     # 16x64 or 32x32 one spins MTLCompilerService for hours at GBs of memory
     # (warp-nn's element-wise ops and GRU / LSTM cells). Large tiles therefore
-    # copy the part inside the array without a test per element.
+    # copy the part inside the array without a test per element. (A second,
+    # unclipped path for tiles inside the array crashed the compiler on a
+    # blocked Cholesky with 64x64 tiles.)
     parts.append("template <typename T>")
     parts.append(
         f"inline {name} {name}_load(T arr, int base, int row_stride, int row_off, int col_off, "
         "int n_rows, int n_cols) {"
     )
     if rows * cols > _CHECKED_LOAD_UNROLL_MAX:
-        parts.append(
-            f"    if (row_off >= 0 && row_off + {rows} <= n_rows && col_off >= 0 && col_off + {cols} <= n_cols)"
-        )
-        parts.append(f"        return {name}_load(arr, base, row_stride, row_off, col_off);")
         parts.append(f"    {name} t;")
         parts.append(f"    for (int k = 0; k < {rows * cols}; ++k) t.c[k] = {_sc_zero(msl_scalar)};")
         parts.append(f"    int i1 = min({rows}, n_rows - row_off), j1 = min({cols}, n_cols - col_off);")
@@ -27671,6 +27669,11 @@ _RANGE_CALL_PAT = re.compile(r"^var_(\w+)\s*=\s*wp::range\(([^()]*)\);$")
 _BINARY_CALL_PAT = re.compile(r"^var_(\w+)\s*=\s*wp::(add|sub|copy|int32|int)\(\s*(\w+)\s*(?:,\s*(\w+)\s*)?\);$")
 _COMPARE_EQ_PAT = re.compile(r"^var_(\w+)\s*=\s*\(\s*(\w+)\s*==\s*(\w+)\s*\);$")
 _JUMP_PAT = re.compile(r"\bgoto\s+(\w+)\s*;|\breturn\b")
+_LEADER_CALL_PAT = re.compile(r"^(var_\w+)\s*=\s*wp::(where|extract)\(([^()]*)\);$")
+_SCATTER_MASKED_PAT = re.compile(r"^wp::tile_scatter_masked\(([^()]*)\);$")
+# ``p = &(s.f)`` / ``p = &(q->f)`` / ``p = wp::indexref(&v, i)``: a pointer into a local.
+_LOCAL_POINTER_PAT = re.compile(r"^(var_\w+)\s*=\s*(?:&\(\s*|wp::indexref\(\s*&?\(?\s*)(var_\w+)")
+_LOCAL_WRITE_PAT = re.compile(r"^(?:(var_\w+)\s*=[^=]|wp::\w+(?:<[^()]*>)?\(\s*&?\(?\s*(var_\w+))")
 
 
 def _lane_strides_blocks(adj) -> bool:
@@ -27681,7 +27684,10 @@ def _lane_strides_blocks(adj) -> bool:
     is the same on every lane) and in ``if lane == 0:`` /
     ``if lane == wp.block_dim() - 1:`` guards, ``wp.block_dim()`` solely as
     that step and in that guard, and scalar atomics run only inside such a
-    loop or guard. Any other use, above all index arithmetic like
+    loop or guard. A value picked by ``if lane == 0:`` may only be scattered
+    into a tile by lane 0 (``wp.tile_scatter_masked(t, i, v, lane == 0)``),
+    and no local changed inside a guard or strided loop may be read outside
+    it: it differs between lanes. Any other use, above all index arithmetic like
     ``block * wp.block_dim() + lane``, needs the real lanes. A conservative
     single pass over the forward IR: whatever it does not recognise is False.
     """
@@ -27700,12 +27706,19 @@ def _lane_strides_blocks(adj) -> bool:
     const = {f"var_{v.label}": v.constant for v in adj.variables if v.constant is not None}
     text = "\n".join(lines)
     # Kinds: lane (plus a uniform offset) / width / last lane / one-lane guard
-    # / lane-strided range. Unlisted names hold uniform values or loop work.
+    # (guard0: lane 0) / lane-strided range / leader (right on lane 0 only).
+    # Unlisted names hold uniform values or loop work.
     kind: dict[str, str] = {}
     # Open regions: ("strided" | "guard" | "", closing goto label or None).
     regions: list[tuple[str, str | None]] = []
+    # Guards and strided loops open at each line, named by their first line.
+    lane_regions: list[tuple[int, ...]] = []
+    open_at: list[int] = []
     pending: str | None = None
     for i, ln in enumerate(lines):
+        del open_at[len(regions) :]
+        open_at.extend([i - 1] * (len(regions) - len(open_at)))
+        lane_regions.append(tuple(at for at, r in zip(open_at, regions) if r[0]))
         m = _TID_ARGS_PAT.search(ln)
         if m is not None:
             kind[[a.strip() for a in m.group(2).split(",")][int(m.group(1)) - 1]] = "lane"
@@ -27729,6 +27742,7 @@ def _lane_strides_blocks(adj) -> bool:
             if not regions or regions[-1][1] is not None:
                 return False
             was_guard = regions.pop()[0] == "guard"
+            del open_at[len(regions) :]
             if was_guard and ("else" in ln or (i + 1 < len(lines) and lines[i + 1].startswith("else"))):
                 return False
             if ln.endswith("{"):
@@ -27753,7 +27767,7 @@ def _lane_strides_blocks(adj) -> bool:
         used = {v for v in re.findall(r"\bvar_\w+\b", ln) if v in kind}
         if ln.endswith("{"):
             m = re.match(r"^if \((var_\w+)\) \{$", ln)
-            if m is not None and kind.get(m.group(1)) == "guard":
+            if m is not None and kind.get(m.group(1)) in ("guard", "guard0"):
                 regions.append(("guard", None))
                 continue
             if used:
@@ -27801,10 +27815,68 @@ def _lane_strides_blocks(adj) -> bool:
                 a, b = b, a
             zero = b in const and not isinstance(const[b], bool) and const[b] == 0
             if kind.get(a) == "lane" and (kind.get(b) == "last" or (b not in kind and zero)):
-                kind[f"var_{m.group(1)}"] = "guard"
+                kind[f"var_{m.group(1)}"] = "guard0" if b not in kind else "guard"
+                continue
+        m = _LEADER_CALL_PAT.match(ln)
+        if m is not None:
+            args = [a.strip() for a in m.group(3).split(",")]
+            kinds = [kind.get(a) for a in args]
+            if (m.group(2) == "where" and kinds == ["guard0", None, None]) or (
+                m.group(2) == "extract" and kinds[0] == "leader" and not any(kinds[1:])
+            ):
+                kind[m.group(1)] = "leader"
+                continue
+        m = _SCATTER_MASKED_PAT.match(ln)
+        if m is not None:
+            kinds = [kind.get(a.strip()) for a in m.group(1).split(",")]
+            if kinds[-1] == "guard0" and kinds[-2] in ("leader", None) and not any(kinds[:-2]):
                 continue
         return False
-    return True
+    leaders = {name for name, k in kind.items() if k == "leader"}
+    return not _locals_leave_lane_regions(lines, lane_regions, adj, leaders)
+
+
+def _locals_leave_lane_regions(
+    lines: list[str], lane_regions: list[tuple[int, ...]], adj, leaders: set[str]
+) -> bool:
+    """Whether a local written in a lane guard or strided loop is used outside of it.
+
+    ``lane_regions[i]`` are the guards and strided loops open at line ``i``.
+    (Re)initializations are no use, nor is the merge after a guard that
+    defines one of ``leaders``; arrays and tiles are shared by the block and
+    skipped.
+    """
+    shared = {
+        f"var_{v.label}"
+        for v in (*adj.variables, *adj.args)
+        if v.ctype().startswith(("wp::array_t", "wp::indexedarray", "wp::tile_"))
+    }
+    points_into: dict[str, str] = {}
+    writes: list[tuple[int, str]] = []
+    for i, ln in enumerate(lines):
+        m = _LOCAL_POINTER_PAT.match(ln)
+        if m is not None:
+            points_into[m.group(1)] = points_into.get(m.group(2), m.group(2))
+        if not lane_regions[i]:
+            continue
+        m = _LOCAL_WRITE_PAT.match(ln)
+        if m is not None:
+            name = m.group(1) or m.group(2)
+            writes.append((i, name))
+            if name in points_into:
+                writes.append((i, points_into[name]))
+    for i, name in writes:
+        if name in shared:
+            continue
+        mention = re.compile(rf"\b{name}\b")
+        init = re.compile(rf"^(?:{name}\s*=|wp::assign\(\s*{name}\s*,)(?!.*\b{name}\b)")
+        for j, ln in enumerate(lines):
+            if lane_regions[i][-1] in lane_regions[j] or not mention.search(ln) or init.match(ln):
+                continue
+            m = _LEADER_CALL_PAT.match(ln)
+            if m is None or m.group(1) not in leaders:
+                return True
+    return False
 
 
 class _TiledLaunchDim(list):

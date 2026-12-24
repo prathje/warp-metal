@@ -105,6 +105,37 @@ class TestMetalBlockDimLanes(unittest.TestCase):
                     o[i] = x[i]
                 wp.atomic_add(o, 200 + b, 1.0)
 
+            @case(True)
+            def lane_zero_component(x: A, o: A):
+                b, l = wp.tid()
+                v = wp.vec3(1.0, 2.0, 3.0)
+                if l == 0:
+                    v[1] = 9.0
+                for i in range(b * 8 + l, (b + 1) * 8, wp.block_dim()):
+                    o[i] = v[1]
+
+            @case(True)
+            def partial_sum(x: A, o: A):
+                b, l = wp.tid()
+                s = float(0.0)
+                for i in range(b * 8 + l, (b + 1) * 8, wp.block_dim()):
+                    s += x[i]
+                o[b] = s
+
+            # lane 0 computes, scatters by mask, the lanes share the tile
+            # (mujoco_warp's _JTDACJ_sparse)
+            @wp.kernel(module="unique")
+            def scatter_from_lane_zero(x: A, o: A):
+                b, l = wp.tid()
+                v = wp.vec3()
+                if l == 0:
+                    v = wp.vec3(x[b], x[b + 1], x[b + 2])
+                t = wp.tile_zeros(shape=(3,), dtype=float, storage="shared")
+                for k in range(3):
+                    wp.tile_scatter_masked(t, k, v[k], l == 0)
+                for i in range(b * 8 + l, (b + 1) * 8, wp.block_dim()):
+                    o[i] = x[i] * t[i % 3]
+
             def run(k, dev, tiled):
                 x = wp.array(np.arange(N, dtype=np.float32) + 1, device=dev)
                 o = wp.full(N, -1.0, dtype=float, device=dev)
@@ -113,6 +144,10 @@ class TestMetalBlockDimLanes(unittest.TestCase):
                 else:
                     wp.launch(k, dim=(D, B), inputs=[x, o], block_dim=B, device=dev)
                 return o.numpy()
+
+            # one lane per block (launch_tiled) computes what the real lanes do
+            k = scatter_from_lane_zero
+            np.testing.assert_array_equal(run(k, "metal:0", False), run(k, "cpu", True))
 
             for name, k, raises in kernels:
                 # launch_tiled gives CPU one lane per block: always the fold
