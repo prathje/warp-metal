@@ -180,6 +180,7 @@ from warp._src.codegen_metal_locals import fold_dynamic_array_locals as _fold_dy
 from warp._src.codegen_metal_locals import fold_empty_struct_array_fields as _fold_empty_struct_array_fields
 from warp._src.codegen_metal_locals import fold_local_arrays as _fold_local_arrays
 from warp._src.codegen_metal_locals import lower_inlined_array_slots as _lower_inlined_array_slots
+from warp._src.codegen_metal_locals import split_struct_field_addresses as _split_struct_field_addresses
 from warp.config import DeterministicMode
 
 if TYPE_CHECKING:
@@ -19838,6 +19839,7 @@ def _generate_msl_kernel_uncached(
             if _ct in _SCALAR_CTYPE_TO_MSL
         },
     }
+    _ast_nodes = _split_struct_field_addresses(_ast_nodes)
     _wrap_consts = {str(_l): _c for _l, _c in {**_const_ints, **_inlined_const_ints}.items() if isinstance(_c, int)}
     # Arrays built from snippet addresses (``wp.array(ptr=...)``, lowered by
     # ``_lower_pointer_arrays``) wrap against their own ``<label>_shape``.
@@ -19877,6 +19879,9 @@ def _generate_msl_kernel_uncached(
         extra_const_ints=_inlined_const_ints,
         struct_locals=_inlined_struct_locals,
         struct_arg_arrays_out=_struct_arg_array_fields,
+        wrap_field_indices=lambda _nodes, _aliases: _ast_wrap_negative_array_indices(
+            _nodes, _arg_ndims, _wrap_msl_types, _wrap_consts, field_aliases=_aliases
+        ),
     )
     _struct_field_ndims = _struct_arg_array_ndims(adj, _struct_arg_array_fields)
     if _struct_field_ndims:

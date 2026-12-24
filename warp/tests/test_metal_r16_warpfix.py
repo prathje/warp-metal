@@ -372,5 +372,104 @@ class TestMetalNativeArrayViews(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=120)
 
 
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalStructArrayFields(unittest.TestCase):
+    """Array fields of struct locals, and negative indices through array fields.
+
+    ``s.items[i].f`` raised for a struct local (Newton's mesh recovery data).
+    A negative index was not wrapped in ``s.a[-1]`` when the kernel had
+    assigned ``s.a``, nor in ``s.items[-1].f`` of a struct argument: silent
+    out-of-bounds reads and writes.
+    """
+
+    def test_array_fields_match_cpu(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.struct
+            class Item:
+                th: float
+                v: wp.vec3
+                k: int
+
+            @wp.struct
+            class Rec:
+                keys: wp.array[int]
+                items: wp.array[Item]
+
+            @wp.struct
+            class Outer:
+                rec: Rec
+                n: int
+
+            @wp.struct
+            class Plain:
+                k: wp.array[float]
+                m: wp.array2d[float]
+
+            @wp.func
+            def found(r: Rec, i: int) -> bool:
+                s = r.keys[i]
+                return s >= 0 and r.items[s].th > 2.0
+
+            def kernel(f):
+                return wp.kernel(f, module="unique", enable_backward=False)
+
+            @kernel
+            def k_local(d: Outer, items: wp.array[Item], a: wp.array[float], b: wp.array2d[float], o: wp.array[float]):
+                i = wp.tid()
+                r = d.rec
+                if found(r, i):
+                    o[i] = r.items[r.keys[i]].v[1] + float(r.items[i].k)
+
+            @kernel
+            def k_neg_items(d: Outer, items: wp.array[Item], a: wp.array[float], b: wp.array2d[float], o: wp.array[float]):
+                i = wp.tid()
+                r = d.rec
+                q = Rec()
+                q.items = items
+                o[i] = d.rec.items[i - 4].th + 10.0 * r.items[i - 4].v[2] + 1000.0 * q.items[i - 4].th
+
+            @kernel
+            def k_neg_read(d: Outer, items: wp.array[Item], a: wp.array[float], b: wp.array2d[float], o: wp.array[float]):
+                i = wp.tid()
+                p = Plain(a, b)
+                q = Plain()
+                q.k = b[i - 4]
+                o[i] = p.k[i - 4] + 10.0 * p.m[i - 4, -1] + 100.0 * p.m[i - 4][i % 2 - 2] + 1000.0 * q.k[-1]
+
+            @kernel
+            def k_neg_write(d: Outer, items: wp.array[Item], a: wp.array[float], b: wp.array2d[float], o: wp.array[float]):
+                i = wp.tid()
+                p = Plain()
+                p.k = o
+                p.k[i - 4] = float(i + 1)
+                wp.atomic_add(p.k, i - 4, 2.0)
+
+            def run(k, dev):
+                data = np.zeros(4, dtype=Item.numpy_dtype())
+                data["th"] = np.arange(1, 5)
+                data["v"] = np.arange(12).reshape(4, 3)
+                data["k"] = np.arange(4) + 7
+                items = wp.array(data, dtype=Item, device=dev)
+                d = Outer()
+                d.rec = Rec()
+                d.rec.keys = wp.array([3, -1, 2, 0], dtype=int, device=dev)
+                d.rec.items = items
+                a = wp.array(np.arange(1, 5, dtype=np.float32), device=dev)
+                b = wp.array(np.arange(1, 9, dtype=np.float32).reshape(4, 2), device=dev)
+                o = wp.zeros(4, dtype=float, device=dev)
+                wp.launch(k, dim=4, inputs=[d, items, a, b, o], device=dev)
+                return o.numpy()
+
+            for k in (k_local, k_neg_items, k_neg_read, k_neg_write):
+                np.testing.assert_array_equal(run(k, "metal:0"), run(k, "cpu"), err_msg=k.key)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=120)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

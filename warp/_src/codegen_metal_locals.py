@@ -1798,6 +1798,42 @@ def _to_nodes(lines: list[str]) -> list[Node]:
     return out
 
 
+_DOTTED_ADDRESS_PAT = re.compile(
+    r"^(?P<indent>\s*)var_(?P<lhs>\w+)\s*=\s*wp::address\(\s*var_(?P<root>\w+)\.(?P<path>[A-Za-z_][\w.]*)\s*,(?P<idx>.*)\)\s*;\s*$"
+)
+
+
+def split_struct_field_addresses(nodes: list[Node]) -> list[Node]:
+    """Name the array in ``var_X = wp::address(var_S.f, i)``.
+
+    ``s.f[i].g`` (a field of an element of an array field) reaches the
+    translator with the array still spelled as a member of the struct. The
+    view fold resolves array fields of struct arguments and struct locals
+    from ``p = &(var_S.f); a = wp::load(p); wp::address(a, i)``, the form
+    ``s.f[i]`` has; write this address the same way. Its index is then
+    wrapped like any other as well (``s.f[-1].g``).
+    """
+
+    def rewrite(n: Node) -> list[Node]:
+        if isinstance(n, (Comment, Empty, Pragma)):
+            return [n]
+        m = _DOTTED_ADDRESS_PAT.match(n.raw)
+        if m is None:
+            return [n]
+        ind, lhs = m.group("indent"), m.group("lhs")
+        *outer, last = m.group("path").split(".")
+        out, base = [], f"var_{m.group('root')}."
+        for k, field in enumerate(outer):
+            out.append(f"{ind}var_{lhs}__fp{k} = &({base}{field});")
+            base = f"var_{lhs}__fp{k}->"
+        out.append(f"{ind}var_{lhs}__fp = &({base}{last});")
+        out.append(f"{ind}var_{lhs}__fa = wp::load(var_{lhs}__fp);")
+        out.append(f"{ind}var_{lhs} = wp::address(var_{lhs}__fa,{m.group('idx')});")
+        return _to_nodes(out)
+
+    return _map_leaves(nodes, rewrite)
+
+
 def _drop_decl(n: Node, skip: set[str]) -> list[Node]:
     if not isinstance(n, _RawLine):
         return [n]
