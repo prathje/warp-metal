@@ -106,6 +106,48 @@ class TestMetalNativeDoubleRules(unittest.TestCase):
                 _native_lower_double(f"double y = x; return (float){call};", "f")
         with self.assertRaisesRegex(MetalCodegenError, "long double"):
             _native_lower_double("long double y = x; return (float)y;", "f")
+        # No space before the call, a local function hiding the library's, and Warp's vector functions.
+        for body in (
+            "double y = 1; return y>sin(x) ? 1.0f : 2.0f;",
+            "double y = 1; return i>0?y:exp(x);",
+            "double y = length(v); return (float)y;",
+        ):
+            with self.assertRaisesRegex(MetalCodegenError, "computes in 'double'"):
+                _native_lower_double(body, "f")
+        with self.assertRaisesRegex(MetalCodegenError, "local name"):
+            _native_lower_double("auto floor = [](double v) { return v * 2; }; return (float)floor(x);", "f")
+
+    def test_continued_line_comment(self):
+        from warp._src.codegen_metal import _native_active_code  # noqa: PLC0415
+
+        got = _native_active_code("double a = x; // note \\\n a = 7.0;\n return a;")
+        self.assertEqual(got.split(), "double a = x; return a;".split())
+        got = _native_active_code("#if defined(__CUDACC__) || \\\n defined(__CUDA_ARCH__)\nc\n#else\nh\n#endif")
+        self.assertEqual(got, "h")
+
+    def test_vector_functions_are_warps(self):
+        from warp._src.codegen_metal import _native_lower_double  # noqa: PLC0415
+
+        self.assertIn("= wp::dot(a, b)", _native_lower_double("double y = dot(a, b);", "f"))
+        body = "auto dot = [](float p, float q) { return p; }; double y = dot(a, b);"
+        self.assertIn("= dot(a, b)", _native_lower_double(body, "f"))
+
+    def test_softfloat_source_salts_artifact_cache(self):
+        import builtins  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        from warp._src import codegen_metal  # noqa: PLC0415
+
+        opened = []
+        real_open = builtins.open
+
+        def spy(path, *args, **kwargs):
+            opened.append(str(path))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(codegen_metal, "_codegen_source_hash_cached", None), mock.patch("builtins.open", spy):
+            codegen_metal._codegen_source_hash()
+        self.assertTrue(any(p.endswith("softfloat64.metal") for p in opened), opened)
 
 
 @unittest.skipUnless(_is_apple_silicon() and _has_mlx(), "Requires Apple Silicon and mlx")
@@ -268,6 +310,85 @@ class TestMetalNativeDouble(unittest.TestCase):
             wp.config.metal_fp64 = "emulate"
             np.testing.assert_array_equal(ref.view(np.uint32), run("metal:0").view(np.uint32))
             assert np.abs(ref[1:]).min() > 0.0
+            '''
+        )
+        _run_with_metal_native(self, body)
+
+    def test_conversion_edges_match_cpu(self):
+        # double -> float just above half the smallest subnormal, and
+        # double -> uint64 from 2^63 up.
+        body = textwrap.dedent(
+            '''
+            import numpy as np
+
+            @wp.func_native("double y = x; y = y * scale; y = y * 1e-30; return (float)y;")
+            def tiny(x: float, scale: float) -> float: ...
+
+            @wp.func_native("""
+            double y = x; y = y * 4294967296.0 * 4294967296.0;
+            unsigned long long a = y;
+            uint64_t b = (uint64_t)y;
+            return a == b ? a : 0;
+            """)
+            def big(x: float) -> wp.uint64: ...
+
+            @wp.kernel
+            def k(x: wp.array[float], o: wp.array[float], u: wp.array[wp.uint64]):
+                i = wp.tid()
+                o[i] = tiny(x[i], 1.4e-15)
+                u[i] = big(x[i])
+
+            x = np.linspace(0.0, 0.9999, 4096, dtype=np.float32)
+            res = {}
+            for d in ("cpu", "metal:0"):
+                o, u = wp.zeros(4096, dtype=float, device=d), wp.zeros(4096, dtype=wp.uint64, device=d)
+                wp.launch(k, dim=4096, inputs=[wp.array(x, dtype=float, device=d)], outputs=[o, u], device=d)
+                res[d] = (o.numpy().view(np.uint32), u.numpy())
+            np.testing.assert_array_equal(res["cpu"][0], res["metal:0"][0])
+            np.testing.assert_array_equal(res["cpu"][1], res["metal:0"][1])
+            assert (res["cpu"][0] == 1).any() and (res["cpu"][0] == 0).any()
+            assert (res["cpu"][1] >= 2**63).any()
+            '''
+        )
+        _run_with_metal_native(self, body)
+
+    def test_float64_signature_without_double_local(self):
+        # ``float64`` parameters make a snippet double even if it never says so.
+        body = textwrap.dedent(
+            '''
+            import numpy as np
+            from warp._src.codegen_metal import MetalCodegenError
+
+            wp.config.metal_fp64 = "emulate"
+
+            @wp.func_native("float f = a; return i > 0 ? a * 0.1 + b / 3 - f : 0.1;")
+            def mix(a: wp.float64, b: wp.float64, i: int) -> wp.float64: ...
+
+            @wp.func_native("return sin(a);")
+            def sine(a: wp.float64) -> wp.float64: ...
+
+            @wp.kernel(module="unique")
+            def k(x: wp.array[float], o: wp.array[wp.float64]):
+                i = wp.tid()
+                o[i] = mix(wp.float64(x[i]) / wp.float64(7.0), wp.float64(x[i]), i)
+
+            @wp.kernel(module="unique")
+            def ks(x: wp.array[float], o: wp.array[wp.float64]):
+                o[wp.tid()] = sine(wp.float64(x[wp.tid()]))
+
+            x = np.random.default_rng(5).normal(size=1024).astype(np.float32)
+
+            def run(kernel, d):
+                o = wp.zeros(1024, dtype=wp.float64, device=d)
+                wp.launch(kernel, dim=1024, inputs=[wp.array(x, dtype=float, device=d)], outputs=[o], device=d)
+                return o.numpy().view(np.uint64)
+
+            np.testing.assert_array_equal(run(k, "cpu"), run(k, "metal:0"))
+            try:
+                run(ks, "metal:0")
+                raise AssertionError("fp32 sin of a double")
+            except MetalCodegenError:
+                pass
             '''
         )
         _run_with_metal_native(self, body)

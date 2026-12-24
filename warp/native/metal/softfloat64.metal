@@ -1604,6 +1604,8 @@ static uint softfloat_cvt_f64_to_f32(ulong a, uint mode) {
         bool round_up = false;
         if (mode == RMODE_UP)   round_up = (ua.sign == 0UL) && any_dropped;
         if (mode == RMODE_DOWN) round_up = (ua.sign == 1UL) && any_dropped;
+        // Warp: (2^-150, 2^-149) rounds up to the smallest subnormal; 2^-150 ties to zero.
+        if (mode == RMODE_NEAREST) round_up = exp_unbiased == -150 && ua.mantissa > 0x0010000000000000UL;
         return sign32 | (round_up ? 1u : 0u);
     }
 
