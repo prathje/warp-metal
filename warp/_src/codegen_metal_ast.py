@@ -4903,6 +4903,19 @@ def _collect_field_aliases_round(
             ):
                 wa = _strip_var_prefix(n.expr.args[1].strip())
                 wb = _strip_var_prefix(n.expr.args[2].strip())
+                if wa is not None and wb is not None and n.lhs not in load_aliases:
+                    # Array phi ``arr = wp.where(c, a, b)`` — what an
+                    # ``if``/``elif`` that binds an array local in each
+                    # branch lowers to (mujoco_warp's multiccd picks the
+                    # mesh arrays of geom1 or geom2). When both branches
+                    # name the same storage the choice is moot and the
+                    # result aliases it; different arrays stay unresolved
+                    # (a clear error downstream).
+                    ba = (wa, []) if wa in array_arg_labels else view_aliases.get(wa) or load_aliases.get(wa)
+                    bb = (wb, []) if wb in array_arg_labels else view_aliases.get(wb) or load_aliases.get(wb)
+                    if ba is not None and bb is not None and ba[0] == bb[0] and list(ba[1]) == list(bb[1]):
+                        load_aliases[n.lhs] = (ba[0], list(ba[1]))
+                        changed = True
                 if wa is not None and wb is not None and n.lhs not in where_edges:
                     where_edges[n.lhs] = (wa, wb)
                     changed = True
@@ -5085,8 +5098,9 @@ def _apply_view_rewrites(
             isinstance(n, Assign)
             and n.lhs in field_load_aliases
             and isinstance(n.expr, Builtin)
-            and n.expr.name == "load"
+            and n.expr.name in ("load", "where")
         ):
+            # ``where``: an array phi whose branches share one backing.
             continue
 
         # 2. Rewrite address / array_store / atomic_* on a view.

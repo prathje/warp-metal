@@ -18889,7 +18889,15 @@ def _lower_array_slot_ir(lines: list[str], adj, all_lines: list[str]) -> list[st
 _PAREN_FIELD_CHAIN_PAT = re.compile(r"\(\s*((?:var|adj)_\w+(?:\.\w+)*)\s*\)\.")
 
 
+# ``wp.tile_empty(...)`` (Warp 1.20): a tile with undefined contents that
+# the kernel overwrites before reading. Zero contents are one valid outcome,
+# so it shares every ``tile_zeros`` lowering (register, shared, distributed).
+_TILE_EMPTY_CALL_PAT = re.compile(r"\bwp::tile_empty\s*<")
+
+
 def _normalize_ir_line(line: str) -> str:
+    if "tile_empty" in line:
+        line = _TILE_EMPTY_CALL_PAT.sub("wp::tile_zeros<", line)
     if ")." not in line:
         return line
     prev = None

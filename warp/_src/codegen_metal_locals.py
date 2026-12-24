@@ -1266,6 +1266,55 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
         m = _ASSIGN_VOID_PAT.match(n.raw)
         if m and m.group("dst") in array_labels and m.group("dst") not in arg_ndim:
             rebound.add(m.group("dst"))
+    # Array phis: ``arr = wp::where(c, a, b)`` is what an ``if``/``else``
+    # binding an array local in both branches lowers to (mujoco_warp's
+    # render kernel picks ``hfield_bvh_id`` or ``mesh_bvh_id``). They join
+    # the selector scheme when both sides are kernel arguments or locals
+    # built from them by copies, views, assigns and other phis; any other
+    # source (a struct field load) is left to the view fold, which aliases
+    # a phi whose sides share one backing array.
+    where_at: dict[int, tuple[str, str, str, str]] = {}  # id(node) -> (lhs, cond, a, b)
+    phi_defs: dict[str, list[tuple[str, ...] | None]] = {}
+    for n in leaves:
+        raw = n.raw
+        m = _ASSIGN_VOID_PAT.match(raw)
+        if m and m.group("dst") in array_labels:
+            phi_defs.setdefault(m.group("dst"), []).append((m.group("src"),))
+            continue
+        m = _STRUCT_ASSIGN_PAT.match(raw)
+        if not m or m.group("lhs") not in array_labels or m.group("lhs") in arg_ndim:
+            continue
+        lhs = m.group("lhs")
+        mc = _ASSIGN_CALL_PAT.match(raw)
+        deps: tuple[str, ...] | None = None
+        if mc and mc.group("fn") == "where":
+            wargs = [x.strip() for x in _split_top_level_args(mc.group("args"))]
+            if len(wargs) == 3 and all(a.startswith("var_") for a in wargs[1:]):
+                deps = (wargs[1][4:], wargs[2][4:])
+                where_at[id(n)] = (lhs, wargs[0], deps[0], deps[1])
+        elif mc and mc.group("fn") == "view":
+            vargs = [x.strip() for x in _split_top_level_args(mc.group("args"))]
+            if vargs and vargs[0].startswith("var_") and vargs[0][4:] in arg_ndim:
+                deps = ()
+        else:
+            mcp = _COPY_ANY_PAT.match(raw)
+            if mcp:
+                deps = (mcp.group("src"),)
+        phi_defs.setdefault(lhs, []).append(deps)
+    resolvable = {lbl for lbl, defs in phi_defs.items() if all(d is not None for d in defs)}
+    changed = True
+    while changed:
+        changed = False
+        for lbl in list(resolvable):
+            if any(dep not in arg_ndim and dep not in resolvable for d in phi_defs[lbl] for dep in d):
+                resolvable.discard(lbl)
+                changed = True
+    where_at = {
+        k: v
+        for k, v in where_at.items()
+        if v[0] in resolvable and not (v[2] == v[3] and v[2] in arg_ndim)
+    }
+    rebound |= {v[0] for v in where_at.values()}
     if not rebound:
         return nodes, set()
     kname = getattr(adj, "fun_name", "?")
@@ -1291,6 +1340,10 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
         m = _COPY_ANY_PAT.match(raw)
         if m and m.group("lhs") in array_labels and (m.group("src") in array_labels or m.group("src") in arg_ndim):
             parent[find(m.group("lhs"))] = find(m.group("src"))
+        if id(n) in where_at:
+            lhs, _cond, wa, wb = where_at[id(n)]
+            parent[find(lhs)] = find(wa)
+            parent[find(wb)] = find(lhs)
     dyn_roots = {find(x) for x in rebound}
     members = {x for x in list(parent) if find(x) in dyn_roots and x in array_labels and x not in arg_ndim}
 
@@ -1303,6 +1356,7 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
     decls: list[Node] = []
     cands: dict[str, list[tuple[str, int]]] = {}
     cand_at: dict[int, int] = {}  # id(node) -> candidate
+    where_cand: dict[tuple[int, str], int] = {}  # (id(phi node), argument side) -> candidate
 
     def add_cand(group: str, cand: tuple[str, int]) -> int:
         lst = cands.setdefault(group, [])
@@ -1323,6 +1377,11 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
         m = _COPY_ANY_PAT.match(raw)
         if m and m.group("lhs") in members and m.group("src") in arg_ndim:
             cand_at[id(n)] = add_cand(find(m.group("lhs")), (m.group("src"), 0))
+        if id(n) in where_at:
+            lhs, _cond, wa, wb = where_at[id(n)]
+            for src in (wa, wb):
+                if src in arg_ndim:
+                    where_cand[(id(n), src)] = add_cand(find(lhs), (src, 0))
     nlead = {g: max((k for _b, k in lst), default=0) for g, lst in cands.items()}
     for mlabel in sorted(members):
         decls.append(_RawLine(raw=f"    int var_{mlabel}__sel = -1;"))
@@ -1385,6 +1444,27 @@ def fold_dynamic_array_locals(nodes: list[Node], adj, var_ctypes: dict[str, str]
                 out = [f"{indent}var_{lhs}__i{k} = {a};" for k, a in enumerate(args[1:])]
             out.append(f"{indent}var_{lhs}__sel = {c};")
             return _to_nodes(out)
+        if id(n) in where_at:
+            lhs, cond, wa, wb = where_at[id(n)]
+            indent = raw[: len(raw) - len(raw.lstrip())]
+            out_nodes: list[Node] = []
+            for src, c in ((wa, f"({cond})"), (wb, f"(!({cond}))")):
+                if (id(n), src) in where_cand:
+                    body = [f"{indent}    var_{lhs}__sel = {where_cand[(id(n), src)]};"]
+                elif src in members:
+                    body = [f"    {ln}" for ln in copy_member(indent, lhs, src)]
+                else:
+                    raise fail("unsupported source for a runtime-selected array local", raw)
+                out_nodes.append(
+                    If(
+                        raw=f"{indent}if {c} {{",
+                        cond=c,
+                        body=tuple(_to_nodes(body)),
+                        raw_open=f"{indent}if {c} {{",
+                        raw_close=f"{indent}}}",
+                    )
+                )
+            return out_nodes
         m = _ASSIGN_VOID_PAT.match(raw)
         if m and m.group("dst") in members:
             if m.group("src") not in members:

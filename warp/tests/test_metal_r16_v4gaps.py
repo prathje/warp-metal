@@ -9,7 +9,9 @@
 - ``wp.cast`` (bit reinterpretation);
 - ``wp.tile_load_indexed`` of vec elements;
 - ``wp.tile_reduce(fn, wp.tile(struct))`` in a block that runs as one thread;
-- one-element ``wp.tile_load`` / ``wp.tile_store`` of vec elements.
+- one-element ``wp.tile_load`` / ``wp.tile_store`` of vec elements;
+- array locals bound in both branches of an ``if`` (array phis);
+- ``wp.tile_empty``.
 """
 
 import textwrap
@@ -387,6 +389,157 @@ class TestMetalR16V4Gaps(unittest.TestCase):
             for c, m in zip(res["cpu"], res["metal:0"]):
                 assert np.abs(c).max() > 0.1
                 np.testing.assert_allclose(m, c, rtol=1e-6, atol=1e-6)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_array_local_bound_in_both_branches(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            from warp._src.codegen_metal import MetalCodegenError
+            from warp._src.metal_dispatch import MetalDispatchError
+
+            @wp.struct
+            class Geom:
+                kind: int
+                vertnum: int
+                vert: wp.array[wp.vec3]
+                idx: wp.array[int]
+
+            @wp.func
+            def far_vert(g1: Geom, g2: Geom, d: wp.vec3) -> wp.vec3:
+                # ``vert`` / ``idx`` are phis of two struct fields
+                n = int(0)
+                if g1.kind == 1:
+                    vert = g1.vert
+                    idx = g1.idx
+                    n = g1.vertnum
+                elif g2.kind == 1:
+                    vert = g2.vert
+                    idx = g2.idx
+                    n = g2.vertnum
+                best = float(-1.0e30)
+                p = wp.vec3()
+                for i in range(n):
+                    v = vert[idx[i]]
+                    if wp.dot(v, d) > best:
+                        best = wp.dot(v, d)
+                        p = v
+                return p
+
+            @wp.kernel(module="unique")
+            def k(kind1: wp.array[int], kind2: wp.array[int], d: wp.array[wp.vec3], verts: wp.array[wp.vec3],
+                  order: wp.array[int], out: wp.array[wp.vec3]):
+                i = wp.tid()
+                g1 = Geom()
+                g1.kind = kind1[i]
+                if kind1[i] == 1:
+                    g1.vert = verts
+                    g1.idx = order
+                    g1.vertnum = verts.shape[0] - i
+                g2 = Geom()
+                g2.kind = kind2[i]
+                if kind2[i] == 1:
+                    g2.vert = verts
+                    g2.idx = order
+                    g2.vertnum = 5 + i
+                out[i] = far_vert(g1, g2, d[i])
+
+            @wp.kernel(module="unique")
+            def k_two(sel: wp.array[int], a: wp.array[float], b: wp.array[float], m2: wp.array2d[float],
+                      out: wp.array[float], o2: wp.array[float]):
+                # two different arrays: a runtime choice (mujoco_warp's
+                # render kernel picks one of two BVH id arrays this way)
+                i = wp.tid()
+                if sel[i] == 1:
+                    arr = a
+                else:
+                    arr = b
+                out[i] = arr[i] * 2.0 + float(arr.shape[0])
+                # a row view on one side, a whole array on the other, and a
+                # phi of a phi
+                if sel[i] == 1:
+                    row = m2[i % 2]
+                else:
+                    row = arr
+                if i % 3 == 0:
+                    pick = row
+                else:
+                    pick = a
+                o2[i] = pick[i] + 10.0 * float(pick.shape[0])
+                if sel[i] == 0:
+                    arr[i] = -1.0  # writes b
+
+            rng = np.random.default_rng(3)
+            n = 24
+            kind1 = rng.integers(0, 2, n).astype(np.int32)
+            kind2 = rng.integers(0, 2, n).astype(np.int32)
+            dirs = rng.normal(size=(n, 3)).astype(np.float32)
+            verts = rng.normal(size=(40, 3)).astype(np.float32)
+            order = rng.permutation(40).astype(np.int32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                out = wp.zeros(n, dtype=wp.vec3, device=dev)
+                wp.launch(k, dim=n, inputs=[wp.array(kind1, device=dev), wp.array(kind2, device=dev),
+                          wp.array(dirs, dtype=wp.vec3, device=dev), wp.array(verts, dtype=wp.vec3, device=dev),
+                          wp.array(order, device=dev)], outputs=[out], device=dev)
+                res[dev] = out.numpy()
+            assert np.abs(res["cpu"]).max() > 0.1
+            assert not res["cpu"][(kind1 != 1) & (kind2 != 1)].any()
+            np.testing.assert_array_equal(res["metal:0"], res["cpu"])
+
+            sel = rng.integers(0, 2, n).astype(np.int32)
+            a = rng.normal(size=n).astype(np.float32)
+            b = rng.normal(size=n + 3).astype(np.float32)
+            m2 = rng.normal(size=(2, n + 7)).astype(np.float32)
+            ii = np.arange(n)
+            ref = (np.where(sel == 1, a, b[:n]) * np.float32(2.0) + np.where(sel == 1, n, n + 3)).astype(np.float32)
+            row_v = np.where(sel == 1, m2[ii % 2, ii], b[:n])
+            row_n = np.where(sel == 1, n + 7, n + 3)
+            ref2 = (np.where(ii % 3 == 0, row_v, a) + np.float32(10.0) * np.where(ii % 3 == 0, row_n, n)).astype(np.float32)
+            for dev in ("cpu", "metal:0"):
+                out = wp.zeros(n, dtype=float, device=dev)
+                o2 = wp.zeros(n, dtype=float, device=dev)
+                bd = wp.array(b, device=dev)
+                wp.launch(k_two, dim=n, inputs=[wp.array(sel, device=dev), wp.array(a, device=dev), bd,
+                          wp.array(m2, device=dev)], outputs=[out, o2], device=dev)
+                np.testing.assert_array_equal(out.numpy(), ref, err_msg=dev)
+                np.testing.assert_array_equal(o2.numpy(), ref2, err_msg=dev)
+                np.testing.assert_array_equal(bd.numpy()[:n], np.where(sel == 1, b[:n], -1.0).astype(np.float32), err_msg=dev)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_tile_empty(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            N = 16
+            @wp.kernel(module="unique", enable_backward=False)
+            def k(a: wp.array2d[float], out: wp.array2d[float], o2: wp.array3d[float]):
+                w, lane = wp.tid()
+                d = wp.tile_empty(shape=N, dtype=float, storage="shared")
+                r = wp.tile_empty(shape=(4, 4), dtype=float)
+                src = wp.tile_load(a[w], shape=N)
+                for i in range(N):
+                    d[i] = src[i] * 2.0
+                for i in range(4):
+                    for j in range(4):
+                        r[i, j] = src[i * 4 + j] + float(i)
+                wp.tile_store(out[w], d)
+                wp.tile_store(o2[w], r)
+
+            rng = np.random.default_rng(0)
+            a = rng.normal(size=(6, N)).astype(np.float32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                out = wp.zeros((6, N), dtype=float, device=dev); o2 = wp.zeros((6, 4, 4), dtype=float, device=dev)
+                wp.launch_tiled(k, dim=6, inputs=[wp.array(a, device=dev)], outputs=[out, o2], block_dim=32, device=dev)
+                res[dev] = (out.numpy(), o2.numpy())
+            np.testing.assert_allclose(res["cpu"][0], a * 2, rtol=1e-6)
+            for c, m in zip(res["cpu"], res["metal:0"]):
+                np.testing.assert_array_equal(c, m)
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
