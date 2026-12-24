@@ -10667,7 +10667,15 @@ def _coop_block_classify(adj, honest: bool = False) -> _CoopPlan | None:
             continue
         if rows == _COOP_BLOCK_DIM and cols == 1 and dtype_ctype in _SCALAR_CTYPE_TO_MSL:
             distributed.add(label)
-    if not distributed and not coldist and "builtin_block_dim" not in text and "WP_TILE_SYNC" not in text:
+    if (
+        not distributed
+        and not coldist
+        and "builtin_block_dim" not in text
+        and "WP_TILE_SYNC" not in text
+        # A ``@wp.func`` the kernel calls exchanges lane values through a
+        # ``wp.tile()`` (mujoco_warp's ``_lane_pose``): the lanes are real.
+        and not _lane_value_tile_crosses_lanes(adj)
+    ):
         return None
     full: set[str] = set()
 
@@ -28443,6 +28451,59 @@ _IR_LHS_OP_PAT = re.compile(r"^\s*var_(\w+)\s*=\s*wp::(\w+)\s*[<(]")
 _IR_VAR_PAT = re.compile(r"\bvar_(\w+)\b")
 
 
+_IR_CONST_CMP_PAT = re.compile(r"^\s*var_(\w+)\s*=\s*\(\s*var_(\w+)\s*(==|!=|<=|>=|<|>)\s*var_(\w+)\s*\)\s*;\s*$")
+_IR_CONST_NOT_PAT = re.compile(r"^\s*var_(\w+)\s*=\s*wp::unot\(\s*var_(\w+)\s*\)\s*;\s*$")
+_IR_IF_VAR_PAT = re.compile(r"^\s*if\s*\(\s*var_(\w+)\s*\)\s*\{\s*$")
+_IR_CMP_OPS = {
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+}
+
+
+def _ir_live_lines(adj, lines: list[str]) -> list[str]:
+    """``lines`` without the bodies of ``if`` blocks whose condition is a
+    comparison of compile-time constants that is false.
+
+    ``if wp.static(tile_size) > 1:`` (as opposed to ``if wp.static(tile_size
+    > 1):``) keeps both branches in the IR; ``warp.fem``'s dispatch kernels
+    carry their tile path that way when built for a tile size of 1.
+    """
+    consts: dict[str, object] = {}
+    for v in getattr(adj, "variables", None) or ():
+        c = getattr(v, "constant", None)
+        if isinstance(c, (bool, int, float)):
+            consts[str(v.label)] = c
+    assigned: dict[str, int] = {}
+    for ln in lines:
+        m = _ASSIGN_LINE_PAT.match(ln)
+        if m is not None:
+            assigned[m.group(1)] = assigned.get(m.group(1), 0) + 1
+    out = []
+    skip_depth = 0
+    for ln in lines:
+        s = ln.strip()
+        if skip_depth:
+            skip_depth += s.count("{") - s.count("}")
+            continue
+        m = _IR_CONST_CMP_PAT.match(ln)
+        if m is not None and assigned.get(m.group(1)) == 1 and m.group(2) in consts and m.group(4) in consts:
+            if m.group(2) not in assigned and m.group(4) not in assigned:
+                consts[m.group(1)] = _IR_CMP_OPS[m.group(3)](consts[m.group(2)], consts[m.group(4)])
+        m = _IR_CONST_NOT_PAT.match(ln)
+        if m is not None and assigned.get(m.group(1)) == 1 and m.group(2) in consts:
+            consts[m.group(1)] = not consts[m.group(2)]
+        m = _IR_IF_VAR_PAT.match(ln)
+        if m is not None and m.group(1) in consts and not consts[m.group(1)]:
+            skip_depth = 1
+            continue
+        out.append(ln)
+    return out
+
+
 def _lane_value_tile_crosses_lanes(adj, seen=None) -> bool:
     """Whether ``adj`` (or a user function it calls) reads a ``wp.tile(x)`` across lanes.
 
@@ -28457,12 +28518,15 @@ def _lane_value_tile_crosses_lanes(adj, seen=None) -> bool:
     if id(adj) in seen:
         return False
     seen.add(id(adj))
-    lines = [
-        ln
-        for block in getattr(adj, "blocks", None) or ()
-        for ln in block.body_forward
-        if not ln.lstrip().startswith("//")
-    ]
+    lines = _ir_live_lines(
+        adj,
+        [
+            ln
+            for block in getattr(adj, "blocks", None) or ()
+            for ln in block.body_forward
+            if not ln.lstrip().startswith("//")
+        ],
+    )
     tiles = {m.group(1) for ln in lines for m in _TILE_BUILTIN_TILE_PAT.finditer(ln)}
     changed = bool(tiles)
     while changed:
@@ -28543,6 +28607,7 @@ def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
 
     Raises :class:`MetalCodegenError` where neither model is faithful.
     """
+    _check_tiled_lane_exchange(kernel, artifact, dim, dims, block_dim)
     if isinstance(dim, _TiledLaunchDim) or getattr(artifact, "lane_uses_block_dim", False):
         return True
     reads_lane = getattr(artifact, "lane_tid_arity", 0) == len(dims)
@@ -28581,6 +28646,32 @@ def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
     if len(dims) > 3:
         raise MetalCodegenError(f"{where} Metal cannot keep the lane dim of a 4-D launch.")
     return False
+
+
+def _check_tiled_lane_exchange(kernel, artifact, dim, dims: tuple, block_dim: int) -> None:
+    """Refuse to fold a ``wp.launch_tiled`` kernel whose lanes exchange values.
+
+    The fold runs lane 0 alone. That is the whole block for a kernel that
+    strides over ``wp.block_dim()`` (which reads 1), but a kernel that reads
+    its lane, never asks for the block width and passes per-lane values
+    between lanes through a ``wp.tile()`` does one lane's share of the work
+    per thread: folded, the other lanes' work would silently never run
+    (mujoco_warp's ``_kinematics_lanes`` left every body after the first
+    unwritten).
+    """
+    if (
+        isinstance(dim, _TiledLaunchDim)
+        and getattr(artifact, "lane_value_tile", False)
+        and getattr(artifact, "lane_tid_arity", 0) == len(dims)
+        and not getattr(artifact, "lane_uses_block_dim", False)
+    ):
+        raise MetalCodegenError(
+            f"Kernel '{kernel.key}' (wp.launch_tiled, block_dim={block_dim}) reads its lane of wp.tid(), passes "
+            "per-lane values between lanes through a wp.tile() and never reads wp.block_dim(): every lane does "
+            "its own share of the work. Metal runs such a kernel as real lanes only with block_dim=32 (and tile "
+            "ops that have a per-lane lowering); at this width it would run lane 0 alone and silently skip the "
+            "rest. Launch with block_dim=32, or stride over wp.block_dim() so one lane can do a block's work."
+        )
 
 
 def _lane_tile_launch_error(kernel, block_dim: int) -> str:
