@@ -17804,6 +17804,22 @@ def _native_snippet_is_tile(arg) -> bool:
     return is_tile(arg.type)
 
 
+# Element of a tile handed to a ``@wp.func_native`` snippet. A 1x1 tile is a
+# plain scalar local on Metal (see ``_msl_var_type``). Emitted in front of each
+# snippet helper that takes a tile; the include guard keeps one copy.
+_NATIVE_TILE_ELEM_MSL = (
+    "#ifndef WP_NATIVE_TILE_ELEM\n#define WP_NATIVE_TILE_ELEM\n"
+    "template <typename T>\n"
+    "inline __attribute__((always_inline)) auto wp_native_tile_elem(thread T& t, int i) -> decltype((t.c[i])) "
+    "{ return t.c[i]; }\n"
+    "inline __attribute__((always_inline)) thread float& wp_native_tile_elem(thread float& t, int) { return t; }\n"
+    "inline __attribute__((always_inline)) thread int& wp_native_tile_elem(thread int& t, int) { return t; }\n"
+    "inline __attribute__((always_inline)) thread uint& wp_native_tile_elem(thread uint& t, int) { return t; }\n"
+    "inline __attribute__((always_inline)) thread bool& wp_native_tile_elem(thread bool& t, int) { return t; }\n"
+    "#endif\n"
+)
+
+
 def _native_lower_tile_access(body: str, label: str, key: str) -> str:
     """Rewrite ``<label>.data(wp::tile_coord(i[, j]))`` (the element
     reference of Warp's C++ shared tile type) to the Metal tile struct's
@@ -17835,11 +17851,11 @@ def _native_lower_tile_access(body: str, label: str, key: str) -> str:
             flat = f"({coord[0].strip()})"
         else:
             flat = f"({coord[0].strip()}) * {label}__cols + ({coord[1].strip()})"
-        out.append(body[pos : m.start()] + f"{label}.c[{flat}]")
+        out.append(body[pos : m.start()] + f"wp_native_tile_elem({label}, {flat})")
         pos = i + close.end()
     out.append(body[pos:])
     lowered = "".join(out)
-    rest = re.sub(r"\b" + re.escape(label) + r"(?:\.c\[|__cols\b)", "", lowered)
+    rest = re.sub(r"\bwp_native_tile_elem\(" + re.escape(label) + r",|\b" + re.escape(label) + r"__cols\b", "", lowered)
     if re.search(r"(?<![\w.])" + re.escape(label) + r"\b", rest):
         raise MetalCodegenError(
             f"@wp.func_native {key!r}: tile parameter {label!r} is used other than through "
@@ -17982,7 +17998,7 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
         body = "#pragma clang fp contract(off)\n" + body
     _tpl = ""
     if tile_params:
-        _tpl = "template <" + ", ".join(f"typename wp_tile_T{k}" for k in range(len(tile_params))) + ">\n"
+        _tpl = _NATIVE_TILE_ELEM_MSL + "template <" + ", ".join(f"typename wp_tile_T{k}" for k in range(len(tile_params))) + ">\n"
     _NATIVE_SNIPPET_DEFS[name] = f"{_tpl}inline {ret_msl} {name}({', '.join(params)}) {{\n{body}\n}}"
     if tile_params:
         _NATIVE_SNIPPET_TILE_PARAMS[name] = tuple(p[0] for p in tile_params)

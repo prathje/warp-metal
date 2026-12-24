@@ -389,15 +389,17 @@ class TestMetalR16V42Gaps(unittest.TestCase):
                 w, lane = wp.tid()
                 acc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
                 small = wp.tile_zeros(shape=7, dtype=int, storage="shared")  # same snippet, another shape
+                one = wp.tile_zeros(shape=1, dtype=int, storage="shared")  # a plain scalar on Metal
                 if lane == 0:
                     for i in range(K):
                         k = a[w, i]
                         if k >= 0 and k < K:
                             tile_set(acc, k, acc[k] + i + 1)
                             tile_set(small, k % 7, i)
+                            tile_set(one, 0, one[0] + k)
                 wp.tile_store(out[w], acc)
                 wp.tile_store(out7[w], small)
-                s = wp.tile_sum(acc)[0]
+                s = wp.tile_sum(acc)[0] + 1000 * one[0]
                 if lane == 0:
                     tot[w] = s
 
@@ -445,7 +447,8 @@ class TestMetalR16V42Gaps(unittest.TestCase):
                     if 0 <= an[w, i] < K:
                         exp[w, an[w, i]] += i + 1
             np.testing.assert_array_equal(res["metal:0"][0], exp)
-            np.testing.assert_array_equal(res["metal:0"][2], exp.sum(axis=1))
+            ksum = np.array([sum(int(k) for k in an[w] if 0 <= k < K) for w in range(5)])
+            np.testing.assert_array_equal(res["metal:0"][2], exp.sum(axis=1) + 1000 * ksum)
             np.testing.assert_allclose(res["metal:0"][3], fn.reshape(5, 3, 13) + 1.0, rtol=1e-6)
 
             dev = "metal:0"
