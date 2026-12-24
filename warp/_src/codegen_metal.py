@@ -20026,7 +20026,9 @@ def _generate_msl_kernel_uncached(
     raw_atomic_pat = re.compile(
         r"(?:atomic_fetch_(add|sub|min|max|and|or|xor)_explicit|wp_atomic_(min|max|cas|exch))\s*\(\s*&\s*(\w+)\["
     )
-    _native_array_ok = {a.label for a in adj.args if _is_array_arg(a)} | ptr_array_labels
+    _native_array_ok = (
+        {a.label for a in adj.args if _is_array_arg(a)} | ptr_array_labels | set(_struct_arg_array_fields)
+    )
     for raw in forward_lines:
         for m in _NATIVE_ARRAY_VIEW_ARG_PAT.finditer(raw):
             # Handed to a native snippet as a raw pointer: may be written.

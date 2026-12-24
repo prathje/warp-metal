@@ -279,5 +279,98 @@ class TestMetalGuardIndirectAccess(unittest.TestCase):
         self.assertIn("r[(3) + __wp_oz]", guard(src % (33, 33)))
 
 
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalNativeArrayViews(unittest.TestCase):
+    """Rows of kernel arrays and of struct fields handed to a native snippet.
+
+    Newton's dense LDL factorization takes the address of ``a[world]`` in a
+    ``@wp.func_native`` and builds per-world matrix views over it.
+    """
+
+    def test_views_reach_native_snippets(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            from warp._src.codegen_metal import MetalCodegenError
+
+            @wp.func_native("return (uint64_t)arr.data;")
+            def ptr_of(arr: wp.array[float]) -> wp.uint64: ...
+
+            @wp.func_native("return arr.data[i] + 1000.0f * arr.shape[0] + 100.0f * (arr.strides[0] / 4);")
+            def peek(arr: wp.array[float], i: int) -> float: ...
+
+            @wp.func
+            def offset_ptr(arr: wp.array[float], i: int) -> wp.uint64:
+                return ptr_of(arr) + wp.uint64(i) * wp.uint64(4)
+
+            @wp.struct
+            class S:
+                a: wp.array2d[float]
+                n: int
+
+            def kernel(f):
+                return wp.kernel(f, module="unique", enable_backward=False)
+
+            @kernel
+            def k_rows(a: wp.array2d[float], c: wp.array3d[float], s: S, o: wp.array2d[float]):
+                w = wp.tid()
+                v = wp.array(ptr=offset_ptr(a[w], 1), shape=(2, 2), dtype=float)
+                u = wp.array(ptr=offset_ptr(o[w], 0), shape=(5,), dtype=float)
+                u[0] = v[1, 1]
+                u[1] = peek(a[w - 3], 1)  # negative index
+                u[2] = peek(c[w, 1], 2)
+                u[3] = peek(c[w][0], 3)
+
+            @kernel
+            def k_struct(a: wp.array2d[float], c: wp.array3d[float], s: S, o: wp.array2d[float]):
+                w = wp.tid()
+                t = float(0.0)
+                for i in range(s.n):
+                    t = t * 3.0 + peek(s.a[i], w)
+                o[w, 0] = t
+                v = wp.array(ptr=offset_ptr(s.a[w], 0), shape=(5,), dtype=float)
+                v[4] = -float(w) - 1.0
+
+            @kernel
+            def k_tiles(a: wp.array2d[float], c: wp.array3d[float], s: S, o: wp.array2d[float]):
+                w = wp.tid()
+                v = wp.array(ptr=offset_ptr(a[w], 0), shape=(2, 2), dtype=float)
+                u = wp.array(ptr=offset_ptr(o[w], 0), shape=(2, 2), dtype=float)
+                t = wp.tile_load(v, shape=(2, 2))
+                wp.tile_store(u, t + t)
+
+            @kernel
+            def k_either(a: wp.array2d[float], c: wp.array3d[float], s: S, o: wp.array2d[float]):
+                w = wp.tid()
+                r = a[w]
+                if w == 1:
+                    r = s.a[0]
+                o[w, 0] = peek(r, 1)
+
+            A = np.arange(1, 16, dtype=np.float32).reshape(3, 5)
+            C = np.arange(24, dtype=np.float32).reshape(3, 2, 4)
+
+            def run(k, dev):
+                s = S()
+                s.a = wp.array(A * 2, device=dev)
+                s.n = 3
+                o = wp.zeros((3, 5), dtype=float, device=dev)
+                wp.launch(k, dim=3, inputs=[wp.array(A, device=dev), wp.array(C, device=dev), s, o], device=dev)
+                return np.concatenate([o.numpy(), s.a.numpy()])
+
+            for k in (k_rows, k_struct, k_tiles):
+                np.testing.assert_array_equal(run(k, "metal:0"), run(k, "cpu"), err_msg=k.key)
+            # a view chosen at run time has no single base array: refused
+            try:
+                run(k_either, "metal:0")
+                raise SystemExit("k_either did not raise")
+            except MetalCodegenError:
+                pass
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=120)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

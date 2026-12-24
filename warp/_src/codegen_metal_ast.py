@@ -5023,6 +5023,44 @@ def _collect_field_ptr_shape_aliases(
             _collect_field_ptr_shape_aliases(n.body, field_ptr_backing, ptr_shift, val_shift)
 
 
+# A folded view handed to a ``@wp.func_native`` snippet (the expression built
+# by ``codegen_metal._native_array_view_expr``).
+_NATIVE_VIEW_EXPR_PAT = re.compile(
+    r"wp_native_array<(?P<elem>[^<>]*)>::make\(\s*reinterpret_cast<ulong>\(\s*var_(?P<lbl>\w+)\s*\)\s*,"
+    r"\s*(?P<nd>[1-4])\s*(?P<dims>(?:,\s*(?:0|\(int\)\w+_shape\[\d\])\s*){4})\)"
+)
+
+
+def _rewrite_native_views(raw: str, view_aliases: dict[str, tuple[str, list[str]]]) -> str:
+    """Address a view of a kernel array inside a native-snippet call.
+
+    ``row = a[w]`` (or an array field of a struct argument) is only an alias
+    of its base array; the snippet gets the base's device address plus the
+    offset of the leading indices, and the trailing dims of its shape.
+    """
+
+    def sub(m: re.Match) -> str:
+        alias = view_aliases.get(m.group("lbl"))
+        if alias is None:
+            return m.group(0)
+        base, lead = alias
+        elem, nd, n_lead = m.group("elem"), int(m.group("nd")), len(lead)
+        offset = "0"
+        for k, lbl in enumerate(lead):
+            term = f"(long)wp_wrap_index(var_{lbl}, {base}_shape[{k}])"
+            offset = term if k == 0 else f"({offset} * (long){base}_shape[{k}] + {term})"
+        for k in range(n_lead, n_lead + nd):
+            if n_lead:
+                offset = f"{offset} * (long){base}_shape[{k}]"
+        addr = f"reinterpret_cast<ulong>(var_{base})"
+        if n_lead:
+            addr += f" + (ulong)({offset}) * sizeof({elem})"
+        dims = ", ".join(f"(int){base}_shape[{n_lead + d}]" if d < nd else "0" for d in range(4))
+        return f"wp_native_array<{elem}>::make({addr}, {nd}, {dims})"
+
+    return _NATIVE_VIEW_EXPR_PAT.sub(sub, raw)
+
+
 def _apply_view_rewrites(
     nodes: tuple[Node, ...] | list[Node],
     slice_aliases: dict[str, str],
@@ -5342,6 +5380,10 @@ def _apply_view_rewrites(
                     )
                 )
                 continue
+
+        if isinstance(n, _RawLine) and "wp_native_array<" in n.raw:
+            out.append(_RawLine(raw=_rewrite_native_views(n.raw, view_aliases)))
+            continue
 
         # 3. Recurse into structured bodies.
         if isinstance(n, If):
