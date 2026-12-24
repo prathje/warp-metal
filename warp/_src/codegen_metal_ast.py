@@ -6251,6 +6251,71 @@ def _nonneg_locals(nodes: list[Node], const_ints: dict[str, int]) -> set[str]:
     return cur | {lbl for lbl, c in const_ints.items() if c >= 0}
 
 
+_ASSIGN_TARGET = re.compile(r"^\s*wp::assign\s*\(\s*var_(\w+)\s*,")
+
+
+def snapshot_view_indices(nodes: list[Node], var_msl_types: dict[str, str]) -> list[Node]:
+    """Copy the index of a row view (``r = m[k]``) when ``k`` is a mutable local.
+
+    Natively ``r`` holds the address of row ``k`` at the time of the view. The
+    view fold replaces ``r`` by ``m`` and the *label* of ``k`` in every later
+    access, which is another row once ``k`` moved on (``wp::assign`` at the
+    end of a dynamic loop's body). Loop variables and single-assignment locals
+    keep their value for as long as the view can be used.
+    """
+    mutable: set[str] = set()
+
+    def scan(seq) -> None:
+        for n in seq:
+            body = getattr(n, "body", None)
+            if isinstance(body, tuple):
+                scan(body)
+                continue
+            m = _ASSIGN_TARGET.match(n.raw)
+            if m and m.group(1) in var_msl_types:
+                mutable.add(m.group(1))
+
+    scan(nodes)
+    if not mutable:
+        return nodes
+
+    def walk(seq) -> list[Node]:
+        from dataclasses import replace as _dc_replace  # noqa: PLC0415
+
+        out: list[Node] = []
+        for n in seq:
+            body = getattr(n, "body", None)
+            if isinstance(body, tuple):
+                out.append(_dc_replace(n, body=tuple(walk(body))))
+                continue
+            span = (
+                _wrap_call_span(n.raw, "view")
+                if isinstance(n, Assign) and isinstance(n.expr, Builtin) and n.expr.name == "view"
+                else None
+            )
+            if span is None:
+                out.append(n)
+                continue
+            open_i, close_i = span
+            args = [a.strip() for a in _split_top_level_args(n.raw[open_i + 1 : close_i])]
+            changed = False
+            for d, a in enumerate(args[1:], 1):
+                mi = _WRAP_INDEX_NAME.match(a)
+                if mi is None or mi.group(1) not in mutable or var_msl_types[mi.group(1)] is None:
+                    continue
+                label = mi.group(1)
+                _WRAP_SEQ[0] += 1
+                tmp = f"{label}__vidx{_WRAP_SEQ[0]}"
+                out.append(_RawLine(raw=f"{_leading_indent(n.raw)}{var_msl_types[label]} var_{tmp} = var_{label};"))
+                var_msl_types[tmp] = var_msl_types[label]
+                args[d] = f"var_{tmp}"
+                changed = True
+            out.append(parse_line(f"{n.raw[: open_i + 1]}{', '.join(args)}{n.raw[close_i:]}") if changed else n)
+        return out
+
+    return walk(nodes)
+
+
 def wrap_negative_array_indices(
     nodes: list[Node],
     arr_ndims: dict[str, int],

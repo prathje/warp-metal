@@ -194,6 +194,9 @@
   frame).
 - Fix `wp.tile_load()` of a one-element tile from an array of `vec2`/`vec3`/`vec4` values on Metal devices, which
   read one component and broadcast it.
+- Fix row views (`row = m[k]`) on Metal devices reading another row once a dynamic loop had advanced `k`.
+- Raise on Metal devices when the shape or truth value of a struct local's array field is read on a path where the field
+  may be unassigned. Such reads returned the shape of the array that another path assigns.
 
 ### Changed
 

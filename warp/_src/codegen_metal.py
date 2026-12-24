@@ -172,6 +172,7 @@ from warp._src.codegen_metal_ast import inline_user_calls as _ast_inline
 from warp._src.codegen_metal_ast import lower_reverse_ranges as _ast_lower_reverse_ranges
 from warp._src.codegen_metal_ast import parse as _ast_parse
 from warp._src.codegen_metal_ast import query_iterator_vars as _ast_query_iterator_vars
+from warp._src.codegen_metal_ast import snapshot_view_indices as _ast_snapshot_view_indices
 from warp._src.codegen_metal_ast import wrap_negative_array_indices as _ast_wrap_negative_array_indices
 from warp._src.codegen_metal_locals import check_struct_copy_field_stores as _check_struct_copy_field_stores
 from warp._src.codegen_metal_locals import fold_arg_slice_views as _fold_arg_slice_views
@@ -19927,6 +19928,7 @@ def _generate_msl_kernel_uncached(
             _src_nd = _arg_ndims.get(_m.group("src"), _ptr_array_ndims.get(_m.group("src")))
             if _src_nd == 1:
                 _ptr_array_ndims[_m.group("lbl")] = 1
+    _ast_nodes = _ast_snapshot_view_indices(_ast_nodes, _wrap_msl_types)
     _ast_nodes = _ast_wrap_negative_array_indices(
         _ast_nodes,
         {

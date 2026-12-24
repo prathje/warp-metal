@@ -11,6 +11,7 @@
 - ``wp.tile_reduce(fn, wp.tile(struct))`` in a block that runs as one thread;
 - one-element ``wp.tile_load`` / ``wp.tile_store`` of vec elements;
 - array locals bound in both branches of an ``if`` (array phis);
+- row views whose index local is advanced later;
 - ``wp.tile_empty``;
 - ``wp.tile_cholesky_inplace(..., zero_opposite=False)``;
 - deterministic-mode kernels with atomics (refused).
@@ -643,6 +644,73 @@ class TestMetalR16V4Gaps(unittest.TestCase):
             """
         )
         _run_with_metal_native(self, snippet, timeout=300)
+
+    def test_row_view_keeps_its_index(self):
+        # ``r = m[k]`` refers to the row at the time of the view, also after a
+        # dynamic loop advanced ``k`` (forward and reverse mode).
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            @wp.struct
+            class S:
+                m: wp.array2d[float]
+
+            @wp.kernel(module="unique")
+            def k(s: wp.array[int], m: wp.array2d[float], t: wp.array3d[float], o: wp.array[float]):
+                i = wp.tid()
+                a = int(0)
+                b = int(2)
+                r = m[a]
+                q = t[a + 1][b]
+                p = t[b]
+                for _j in range(s[i] + 2):
+                    a += 1
+                    b -= 1
+                o[i] = r[i] * r[i] + 10.0 * q[i] + 100.0 * p[1, i] + float(a)
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def k_struct(s: wp.array[int], g: S, m: wp.array2d[float], o: wp.array[float]):
+                i = wp.tid()
+                h = S()
+                h.m = m
+                a = wp.uint32(1)
+                r = g.m[a]
+                q = h.m[a]
+                x = float(0.0)
+                while a < wp.uint32(5 + s[i]):
+                    a += wp.uint32(2)
+                    x += r[i] - 2.0 * q[i]
+                o[i] = x
+
+            n = 16
+            rng = np.random.default_rng(4)
+            sel = (np.arange(n) % 2).astype(np.int32)
+            m = rng.normal(size=(8, n)).astype(np.float32)
+            t = rng.normal(size=(8, 4, n)).astype(np.float32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                s = wp.array(sel, device=dev)
+                wm = wp.array(m, device=dev, requires_grad=True)
+                wt = wp.array(t, device=dev, requires_grad=True)
+                o = wp.zeros(n, dtype=float, device=dev, requires_grad=True)
+                tape = wp.Tape()
+                with tape:
+                    wp.launch(k, dim=n, inputs=[s, wm, wt], outputs=[o], device=dev)
+                tape.backward(grads={o: wp.ones(n, dtype=float, device=dev)})
+                g = S()
+                g.m = wp.array(3.0 * m, device=dev)
+                o2 = wp.zeros(n, dtype=float, device=dev)
+                wp.launch(k_struct, dim=n, inputs=[s, g, wm], outputs=[o2], device=dev)
+                res[dev] = (o.numpy(), wm.grad.numpy(), wt.grad.numpy(), o2.numpy())
+            ref = m[0] ** 2 + 10.0 * t[1, 2] + 100.0 * t[2, 1] + sel + 2
+            np.testing.assert_allclose(res["metal:0"][0], ref, rtol=1e-5, atol=1e-4)
+            for c, x in zip(res["cpu"], res["metal:0"]):
+                assert np.abs(c).max() > 0.1
+                np.testing.assert_allclose(x, c, rtol=1e-5, atol=1e-5)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=240)
 
     def test_tile_empty(self):
         snippet = textwrap.dedent(
