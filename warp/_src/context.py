@@ -12858,6 +12858,25 @@ def launch(
         ):
             dim = _canonicalize_dim(dim)
 
+        # ``max_blocks`` is not applied on Metal: every work item runs on its
+        # own thread. That is the same result for a kernel that depends on
+        # ``wp.tid()`` alone, but not for one that counts on at most
+        # ``max_blocks * block_dim`` threads running (scratch storage indexed
+        # by ``index % thread_count``), so say so when the cap would bind.
+        if max_blocks > 0:
+            _metal_items = dim if isinstance(dim, int) else math.prod(dim)
+            if _metal_items > max_blocks * max(1, block_dim):
+                from warp._src.logger import log_warning as _metal_warn  # noqa: PLC0415
+
+                _metal_warn(
+                    f"Kernel '{kernel.key}' was launched on a Metal device with a max_blocks smaller than its "
+                    "launch needs. Metal does not cap the thread count: every work item runs concurrently on "
+                    "its own thread. Kernels that rely on the cap "
+                    "(per-thread scratch rows indexed modulo the thread count) must launch dim=<thread count> "
+                    "and stride over the work themselves.",
+                    once=True,
+                )
+
         if record_cmd:
             # Store the spec and re-dispatch on each ``.launch()`` — see
             # ``MetalLaunch`` for the (lack of) replay optimisation.
@@ -13484,6 +13503,9 @@ def get_suggested_block_size(kernel, device: DeviceLike = None) -> tuple[int, in
             generic kernel, pass an overload returned by :func:`warp.overload`.
         device: The target device. If ``device`` is ``None``, Warp uses the default device.
             For CPU devices, ``get_suggested_block_size()`` returns ``(1, 1)``.
+            So it does for Metal devices, which have no occupancy query and
+            report a :attr:`Device.sm_count <warp.Device.sm_count>` of 0: size
+            launches there as for a CPU device (``if not device.is_cuda``).
 
     Returns:
         A tuple ``(block_size, min_grid_size)`` where ``block_size`` is the

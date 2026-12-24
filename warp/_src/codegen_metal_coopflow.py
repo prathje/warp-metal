@@ -33,6 +33,7 @@ block only if it is computed from uniform values in uniform control flow.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -233,6 +234,7 @@ class _Scope:
     kind: str  # "if" | "loop" | "do"
     div: bool  # entered under a lane-dependent condition
     jump_div: bool = False  # a lane-dependent break/continue left this loop / do block
+    why: str = ""  # the statement that made it lane-dependent
 
 
 def analyze(
@@ -297,7 +299,7 @@ def analyze(
     array_toks = {f"var_{lb}" for lb in array_labels}
     taint: set[str] = set(dist_toks)
     scopes: list[_Scope] = []
-    state = {"sticky": False}
+    state = {"sticky": False, "why": "", "at": ""}
     def_divergent: set[str] = set()
 
     def tainted(text: str) -> bool:
@@ -306,10 +308,22 @@ def analyze(
     def divergent() -> bool:
         return state["sticky"] or any(s.div or s.jump_div for s in scopes)
 
+    def why() -> str:
+        # The statement the lanes part ways at, for the error message.
+        if state["sticky"]:
+            return state["why"]
+        return next((s.why for s in scopes if s.div or s.jump_div), "")
+
+    # ``WARP_METAL_COOPFLOW_TRACE=1``: where each local first became lane-dependent.
+    trace = os.environ.get("WARP_METAL_COOPFLOW_TRACE") == "1"
+    origin: dict[str, str] = {}
+
     def set_taint(tok: str, value: bool) -> None:
         if tok in array_toks:
             return
         if value:
+            if trace and tok not in taint:
+                origin[tok] = f"{state['at']}   [control: {why() if divergent() else '-'}]"
             taint.add(tok)
         elif not scopes and tok not in dist_toks:
             taint.discard(tok)
@@ -318,12 +332,18 @@ def analyze(
         # A lane-dependent break / continue: the lanes part ways until the
         # loop (or the ``do { } while (0)`` of an inlined early return) ends.
         if kind == "return":
+            if not state["sticky"]:
+                state["why"] = state["at"]
             state["sticky"] = True
             return
         for s in reversed(scopes):
             if s.kind in ("loop", "do"):
+                if not s.jump_div:
+                    s.why = s.why or state["at"]
                 s.jump_div = True
                 return
+        if not state["sticky"]:
+            state["why"] = state["at"]
         state["sticky"] = True
 
     def statement(i: int, t: str) -> None:
@@ -347,7 +367,7 @@ def analyze(
                 if div:
                     res.bad.append(
                         f"wp.tile_{op}() over the lanes of a block runs under lane-dependent control flow "
-                        f"(in {t!r})"
+                        f"(in {t!r}, after {why()!r})"
                     )
                 if op in _UNIFORM_RESULT_OPS:
                     uniform_result = True
@@ -362,14 +382,14 @@ def analyze(
                 if div:
                     res.bad.append(
                         f"wp.tile_scatter_masked() into a one-element tile runs under lane-dependent control flow "
-                        f"(in {t!r})"
+                        f"(in {t!r}, after {why()!r})"
                     )
                 return
             elif op == "store" and args and args[-1] in repl_toks:
                 if div:
                     res.bad.append(
                         f"wp.tile_store() of a tile that every lane holds in full runs under lane-dependent "
-                        f"control flow (in {t!r})"
+                        f"control flow (in {t!r}, after {why()!r})"
                     )
                 elif i not in res.replicated_stores:
                     res.replicated_stores.append(i)
@@ -410,6 +430,7 @@ def analyze(
             if not t:
                 i += 1
                 continue
+            state["at"] = t
             mb = _IF_BREAK_PAT.match(t)
             if mb:
                 if divergent() or tainted(mb.group(1)):
@@ -431,7 +452,7 @@ def analyze(
                     start = i
                     while True:
                         j = close.get(start, i1)
-                        scopes.append(_Scope("if", cond_div))
+                        scopes.append(_Scope("if", cond_div, why=code[start]))
                         run(start + 1, j)
                         scopes.pop()
                         tj = code[j] if j < n else ""
@@ -462,6 +483,7 @@ def analyze(
                         outer_div = state["sticky"] or any(s.div or s.jump_div for s in scopes[:-1])
                         if header and (outer_div or tainted(header)):
                             scope.div = True
+                            scope.why = scope.why or t
                             if loop_var is not None:
                                 taint.add(loop_var)
                         run(i + 1, j)
@@ -484,6 +506,11 @@ def analyze(
             i += 1
 
     run(0, n)
+    if trace and res.bad:
+        import sys  # noqa: PLC0415
+
+        for tok in sorted(origin, key=lambda k: (len(k), k)):
+            print(f"coopflow: {tok} <- {origin[tok]}", file=sys.stderr)
     for lb in sorted(res.mirror & def_divergent):
         res.bad.append(
             f"the wp.tile() of a lane value 'var_{lb}' is built under lane-dependent control flow and indexed "

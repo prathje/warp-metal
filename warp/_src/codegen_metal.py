@@ -7990,6 +7990,17 @@ _MISC_MATH_HELPERS: dict[str, str] = {
         "template <typename T>\n"
         "inline __attribute__((always_inline)) T wp_tgm_read(threadgroup T* p, int i) { return p[i]; }"
     ),
+    # ``wp.atomic_add`` on an element of an array built in the kernel
+    # (``wp.array(ptr=...)``): a plain ``device T*``, updated through the
+    # atomic view of the word (as ``wp_adj_accum``). Returns the old value.
+    "wp_pa_atomic_add": (
+        "inline __attribute__((always_inline)) float wp_pa_atomic_add(device float* p, float v) "
+        "{ return atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed); }\n"
+        "inline __attribute__((always_inline)) int wp_pa_atomic_add(device int* p, int v) "
+        "{ return atomic_fetch_add_explicit((device atomic_int*)p, v, memory_order_relaxed); }\n"
+        "inline __attribute__((always_inline)) uint wp_pa_atomic_add(device uint* p, uint v) "
+        "{ return atomic_fetch_add_explicit((device atomic_uint*)p, v, memory_order_relaxed); }"
+    ),
     # Read-only view of an atomic-typed array for the ``wp_tile_*_load``
     # helpers (templated on the source, which they only index).
     "wp_atomic_src": (
@@ -14105,6 +14116,9 @@ class _IRBlocks:
                 self.ok = False
             closes = s.count("}")
             opens = s.count("{")
+            if closes == opens and not s.startswith("}"):
+                # A one-line statement (``int shape[2] = {0, 0};``, ``{ ...; }``).
+                closes = opens = 0
             for _ in range(closes):
                 if len(stack) == 1:
                     self.ok = False
@@ -14747,6 +14761,27 @@ def _translate_tile_intrinsics(
         smem_tiles = {}
     if distributed_tiles is None:
         distributed_tiles = {}
+    if _NATIVE_SNIPPET_PREFIX in line and _NATIVE_SNIPPET_TILE_PARAMS:
+        line = _lower_native_tile_args(
+            line,
+            lambda lb: (
+                tile_var_dims[lb][:2]
+                if (
+                    lb in tile_var_dims
+                    and not tile_var_vec_n.get(lb)
+                    and lb not in smem_tiles
+                    and lb not in distributed_tiles
+                    and lb not in coldist_tiles
+                    and lb not in fill_tiles
+                    and lb not in transpose_views
+                    and lb not in (view_aliases or {})
+                    and lb not in (transpose_aliases or {})
+                )
+                else None
+            ),
+            coop_block_n,
+            is_coop_kernel,
+        )
     if smem_tiles and (_mc := _mres.COPY_STMT_PAT.match(line)) is not None and _mc.group(1) in smem_tiles:
         # Copy between threadgroup-resident tiles (``codegen_metal_resident``):
         # a no-op when they share a slot.
@@ -17138,6 +17173,8 @@ _USER_FUNC_REF_PAT = re.compile(r"\b([A-Za-z_]\w*_\d+)\s*\(")
 # C-library and fixed-width names those CPU branches use onto MSL.
 _NATIVE_SNIPPET_DEFS: dict[str, str] = {}
 _NATIVE_SNIPPET_PREFIX = "wp_native_"
+# Helper name -> positions of its tile parameters (``_native_snippet_tile_param``).
+_NATIVE_SNIPPET_TILE_PARAMS: dict[str, tuple[int, ...]] = {}
 _NATIVE_SNIPPET_REF_PAT = re.compile(r"\b(" + _NATIVE_SNIPPET_PREFIX + r"\w+)\s*\(")
 _NATIVE_SNIPPET_SHIMS = """\
 #ifndef WP_METAL_NATIVE_SNIPPET_SHIMS
@@ -17733,6 +17770,102 @@ def _native_snippet_array_elem(arg, key: str) -> str | None:
     return msl
 
 
+def _native_snippet_is_tile(arg) -> bool:
+    """Whether a native-snippet parameter is a tile."""
+    from warp._src.types import is_tile  # noqa: PLC0415
+
+    return is_tile(arg.type)
+
+
+def _native_lower_tile_access(body: str, label: str, key: str) -> str:
+    """Rewrite ``<label>.data(wp::tile_coord(i[, j]))`` (the element
+    reference of Warp's C++ shared tile type) to the Metal tile struct's
+    element; ``<label>__cols`` is the helper's column-count parameter.
+
+    Anything else done with the tile parameter raises: the Metal tile is a
+    plain value struct without the C++ type's members.
+    """
+    pat = re.compile(r"\b" + re.escape(label) + r"\s*\.\s*data\s*\(\s*wp::tile_coord\s*\(")
+    out = []
+    pos = 0
+    while True:
+        m = pat.search(body, pos)
+        if m is None:
+            break
+        depth, i = 1, m.end()
+        while i < len(body) and depth:
+            depth += body[i] == "("
+            depth -= body[i] == ")"
+            i += 1
+        close = re.match(r"\s*\)", body[i:])
+        coord = _mtiles._split_top(body[m.end() : i - 1])
+        if depth or close is None or not 1 <= len(coord) <= 2:
+            raise MetalCodegenError(
+                f"@wp.func_native {key!r}: cannot lower the element access of tile parameter {label!r} "
+                f"({body[m.start() : i + 8].strip()!r}) on Metal"
+            )
+        if len(coord) == 1:
+            flat = f"({coord[0].strip()})"
+        else:
+            flat = f"({coord[0].strip()}) * {label}__cols + ({coord[1].strip()})"
+        out.append(body[pos : m.start()] + f"{label}.c[{flat}]")
+        pos = i + close.end()
+    out.append(body[pos:])
+    lowered = "".join(out)
+    rest = re.sub(r"\b" + re.escape(label) + r"(?:\.c\[|__cols\b)", "", lowered)
+    if re.search(r"(?<![\w.])" + re.escape(label) + r"\b", rest):
+        raise MetalCodegenError(
+            f"@wp.func_native {key!r}: tile parameter {label!r} is used other than through "
+            f"'{label}.data(wp::tile_coord(...))' element references, which is all Metal supports"
+        )
+    return lowered
+
+
+def _lower_native_tile_args(
+    line: str,
+    dims: Callable[[str], tuple[int, int] | None],
+    coop_block_n: int,
+    is_coop_kernel: bool,
+) -> str:
+    """Pass each tile argument of a native snippet call with its column count.
+
+    The snippet reads and writes elements of the tile in place. That matches
+    CUDA only where a thread's private tile struct is the whole tile: not in
+    a block kernel (each lane would update its own copy) and not for a tile
+    that lives in threadgroup memory, is distributed over the lanes or is a
+    view. ``dims(label)`` gives ``(rows, cols)`` of such a private tile and
+    ``None`` otherwise, which raises.
+    """
+    out = []
+    pos = 0
+    for m in _NATIVE_SNIPPET_REF_PAT.finditer(line):
+        positions = _NATIVE_SNIPPET_TILE_PARAMS.get(m.group(1))
+        if not positions or m.start() < pos:
+            continue
+        depth, i = 1, m.end()
+        while i < len(line) and depth:
+            depth += line[i] == "("
+            depth -= line[i] == ")"
+            i += 1
+        args = [a.strip() for a in _mtiles._split_top(line[m.end() : i - 1])]
+        for p in positions:
+            arg = args[p] if p < len(args) else ""
+            label = arg[len("var_") :] if arg.startswith("var_") else ""
+            d = dims(label) if label and coop_block_n == 0 and not is_coop_kernel else None
+            if d is None:
+                raise MetalCodegenError(
+                    f"MSL codegen: the native snippet {m.group(1)!r} takes the tile {arg!r}, which on Metal is not "
+                    "one thread-private tile here (block / cooperative kernel, or a threadgroup-resident, "
+                    "lane-distributed, vector or view tile); element updates in the snippet would not reach "
+                    "the other lanes"
+                )
+            args[p] = f"{arg}, {d[1]}"
+        out.append(line[pos : m.end()] + ", ".join(args) + ")")
+        pos = i
+    out.append(line[pos:])
+    return "".join(out)
+
+
 def _native_array_view_expr(caller_arg: str, elem_msl: str, ndim: int) -> str:
     """``wp_native_array<T>::make(...)`` for the array ``caller_arg``
     (``var_<label>``); its shape comes from ``<label>_shape``."""
@@ -17769,6 +17902,7 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
     params = []
     caller_args = list(caller_args)
     array_labels = []
+    tile_params: list[tuple[int, str]] = []
     for i, a in enumerate(adj.args):
         elem_msl = _native_snippet_array_elem(a, key)
         if elem_msl is not None:
@@ -17779,6 +17913,14 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
             array_labels.append(a.label)
             if i < len(caller_args):
                 caller_args[i] = _native_array_view_expr(caller_args[i], elem_msl, a.type.ndim)
+            continue
+        if _native_snippet_is_tile(a):
+            # Tile parameter: the caller's tile struct by reference (so the
+            # snippet's element writes land in the caller's tile) and its
+            # column count. A template: one overload of a generic snippet
+            # serves tiles of every shape, as its C++ template does.
+            params.append(f"thread wp_tile_T{len(tile_params)}& {a.label}, int {a.label}__cols")
+            tile_params.append((i, a.label))
             continue
         params.append(f"{_native_snippet_value_type(a.ctype(), f'parameter {a.label!r}', key)} {a.label}")
     ret = adj.arg_types.get("return")
@@ -17796,6 +17938,8 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
     params = [re.sub(r"^wp_f64 ", f"{_NATIVE_F64_TYPE} ", p) for p in params]
     ret_msl = _NATIVE_F64_TYPE if ret_msl == "wp_f64" else ret_msl
     body = _native_lower_integer_names(_native_lower_double(fn_overload.native_snippet, key, f64_signature))
+    for _i, _label in tile_params:
+        body = _native_lower_tile_access(body, _label, key)
     body = _NATIVE_REINTERPRET_WRITE_PAT.sub(r"reinterpret_cast<thread \1&>\2", body)
     if array_labels:
         # ``(T*)arr.data + off``: an unqualified pointer is ``thread`` in
@@ -17809,7 +17953,12 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
         # Snippets on the native ``wp::`` API (see ``_NATIVE_WP_COMPAT_MSL``)
         # and snippets computing in ``double`` keep CPU's unfused float arithmetic.
         body = "#pragma clang fp contract(off)\n" + body
-    _NATIVE_SNIPPET_DEFS[name] = f"inline {ret_msl} {name}({', '.join(params)}) {{\n{body}\n}}"
+    _tpl = ""
+    if tile_params:
+        _tpl = "template <" + ", ".join(f"typename wp_tile_T{k}" for k in range(len(tile_params))) + ">\n"
+    _NATIVE_SNIPPET_DEFS[name] = f"{_tpl}inline {ret_msl} {name}({', '.join(params)}) {{\n{body}\n}}"
+    if tile_params:
+        _NATIVE_SNIPPET_TILE_PARAMS[name] = tuple(p[0] for p in tile_params)
     call = f"{name}({', '.join(caller_args)})"
     if return_value_dst is not None:
         return [_RawLine(raw=f"    var_{return_value_dst} = {call};")]
@@ -18710,17 +18859,96 @@ _ADDR_PASS_PAT = re.compile(
 )
 
 
-def _gpu_address_locals(lines: list[str]) -> set[str]:
+# ``var_P = (wp::uint64*)&(var_V.data);`` -- the ``.ptr`` of an array value.
+_ARRAY_PTR_REF_PAT = re.compile(r"^(?P<indent>\s*)var_(?P<p>\w+)\s*=\s*\(wp::uint64\*\)&\(var_(?P<v>\w+)\.data\)\s*;\s*$")
+_ARRAY_PTR_LOAD_PAT = re.compile(r"^(?P<indent>\s*)var_(?P<x>\w+)\s*=\s*wp::load\(\s*var_(?P<p>\w+)\s*\)\s*;\s*$")
+_ARG_VIEW_DEF_PAT = re.compile(r"^\s*var_(?P<v>\w+)\s*=\s*wp::view\(\s*var_(?P<src>\w+)\s*(?:,(?P<idx>[^;]*))?\)\s*;\s*$")
+
+
+def _arg_view_ptr_addresses(
+    lines: list[str], adj, view_lines: list[str] | None
+) -> tuple[list[str], dict[str, str], set[str]]:
+    """Lower ``arr[i, ...].ptr`` (and ``arr.ptr``) of a kernel array argument
+    to the element's device address.
+
+    Warp emits ``var_P = (wp::uint64*)&(var_V.data); var_X = wp::load(var_P);``
+    with ``var_V = wp::view(var_arr, i, ...)`` (mujoco_warp builds row views
+    with ``wp.array(ptr=efc_J[worldid, 0].ptr + offset, ...)``). The view
+    definitions come from ``view_lines`` (the body before the view fold drops
+    them). Returns ``(lines, {address local: argument}, pointer locals to
+    skip declaring)``. Only 32-bit-or-narrower scalar arrays; anything else
+    is left for the caller to refuse.
+    """
+    refs = [m for ln in lines if (m := _ARRAY_PTR_REF_PAT.match(ln)) is not None]
+    if not refs:
+        return lines, {}, set()
+    arg_types = {a.label: a for a in adj.args if _is_array_arg(a)}
+
+    def _scalar_arg(label: str) -> bool:
+        arg = arg_types.get(label)
+        if arg is None or not hasattr(arg.type, "ndim"):
+            return False
+        msl = _SCALAR_CTYPE_TO_MSL.get(_ARRAY_CTYPE_ELEM_PAT.sub(r"\1", arg.ctype()))
+        return msl is not None and msl != "wp_f64"
+
+    views: dict[str, tuple[str, list[str]]] = {}
+    for ln in view_lines or ():
+        m = _ARG_VIEW_DEF_PAT.match(ln)
+        if m is None:
+            continue
+        idx = [a.strip() for a in _split_top_level_args(m.group("idx") or "") if a.strip()]
+        if m.group("v") in views and views[m.group("v")] != (m.group("src"), idx):
+            views[m.group("v")] = ("", [])  # rebound: not a single view
+        else:
+            views[m.group("v")] = (m.group("src"), idx)
+    ptr_expr: dict[str, tuple[str, str]] = {}
+    for m in refs:
+        v = m.group("v")
+        if _scalar_arg(v):
+            src, idx = v, []
+        else:
+            src, idx = views.get(v, ("", []))
+        if not _scalar_arg(src) or len(idx) > arg_types[src].type.ndim:
+            continue
+        nd = arg_types[src].type.ndim
+        terms = []
+        for k, i in enumerate(idx):
+            inner = " * ".join(f"(long){src}_shape[{j}]" for j in range(k + 1, nd))
+            terms.append(f"(long)({i})" + (f" * {inner}" if inner else ""))
+        ptr_expr[m.group("p")] = (src, " + ".join(terms) or "0")
+    if not ptr_expr:
+        return lines, {}, set()
+    out = []
+    addr_roots: dict[str, str] = {}
+    for ln in lines:
+        m = _ARRAY_PTR_REF_PAT.match(ln)
+        if m is not None and m.group("p") in ptr_expr:
+            continue
+        m = _ARRAY_PTR_LOAD_PAT.match(ln)
+        if m is not None and m.group("p") in ptr_expr:
+            src, flat = ptr_expr[m.group("p")]
+            addr_roots[m.group("x")] = src
+            out.append(f"{m.group('indent')}var_{m.group('x')} = reinterpret_cast<ulong>(var_{src} + ({flat}));")
+            continue
+        out.append(ln)
+    return out, addr_roots, set(ptr_expr)
+
+
+def _gpu_address_locals(lines: list[str], arg_addrs: dict[str, str] | None = None) -> dict[str, str | None]:
     """Locals that hold a Metal device address: the ``uint64`` result of a
-    native snippet handed an array (``(uint64_t)arr.data``), and values
-    derived from one by copies, casts and ``+`` / ``-`` offsets. A local is
-    included only when every assignment to it is such a value."""
+    native snippet handed an array (``(uint64_t)arr.data``), the address of
+    an argument array's element (``arg_addrs``, see
+    :func:`_arg_view_ptr_addresses`), and values derived from one by copies,
+    casts and ``+`` / ``-`` offsets. A local is included only when every
+    assignment to it is such a value. Maps each to the argument its address
+    lies in, where known."""
+    arg_addrs = arg_addrs or {}
     sources: dict[str, list[str]] = {}
     for ln in lines:
         m = _ASSIGN_LINE_PAT.match(ln)
         if m is not None:
             sources.setdefault(m.group(1), []).append(m.group(2))
-    addr: set[str] = set()
+    addr: dict[str, str | None] = {}
     changed = True
     while changed:
         changed = False
@@ -18728,16 +18956,22 @@ def _gpu_address_locals(lines: list[str]) -> set[str]:
             if lbl in addr:
                 continue
             ok = True
+            roots: set[str | None] = set()
             for e in exprs:
                 if e.startswith(_NATIVE_SNIPPET_PREFIX) and "wp_native_array<" in e:
+                    roots.add(None)
+                    continue
+                if lbl in arg_addrs and e.startswith("reinterpret_cast<ulong>("):
+                    roots.add(arg_addrs[lbl])
                     continue
                 pm = _ADDR_PASS_PAT.match(e)
                 src = pm and next((g for g in pm.groups() if g), None)
                 if src is None or src not in addr:
                     ok = False
                     break
+                roots.add(addr[src])
             if ok:
-                addr.add(lbl)
+                addr[lbl] = roots.pop() if len(roots) == 1 else None
                 changed = True
     return addr
 
@@ -18748,10 +18982,15 @@ def _lower_pointer_arrays(
     adjoint: bool,
     consts: dict[str, int] | None = None,
     arg_slices: set[str] | frozenset[str] = frozenset(),
+    view_lines: list[str] | None = None,
 ) -> tuple[list[str], set[str], set[str], dict[str, str]]:
     """Lower arrays built in-kernel to MSL pointer locals.
 
     Forms:
+
+    - ``wp.array(ptr=arr[i, ...].ptr + <byte offset>, shape=..., dtype=...)``
+      over the address of an element of a kernel array argument
+      (:func:`_arg_view_ptr_addresses`; mujoco_warp's Jacobian row views).
 
     - ``wp.array(ptr=<base + offset>, shape=(n, n), dtype=float)`` over an
       address a native snippet took (``(uint64_t)arr.data``) — Kamino's
@@ -18774,7 +19013,8 @@ def _lower_pointer_arrays(
     """
     consts = consts or {}
     arg_types = {a.label: a for a in adj.args}
-    gpu_addrs = _gpu_address_locals(lines)
+    lines, _arg_addrs, _ptr_ref_skip = _arg_view_ptr_addresses(lines, adj, view_lines)
+    gpu_addrs = _gpu_address_locals(lines, _arg_addrs)
     # label -> (msl scalar, ndim, source arg label or None)
     arrays: dict[str, tuple[str, int, str | None]] = {}
     slices: dict[str, list[str]] = {}
@@ -18803,7 +19043,7 @@ def _lower_pointer_arrays(
                     "passed in from the host (e.g. ``wp.array.ptr``) is a host address on Metal. Pass the "
                     "array itself instead."
                 )
-            entry = (msl, len(dims), None)
+            entry = (msl, len(dims), gpu_addrs[m.group("ptr")])
         else:
             m = _SLICE_VIEW_PAT.match(ln)
             if m is None or m.group("sl") not in slices:
@@ -18834,7 +19074,7 @@ def _lower_pointer_arrays(
             raise MetalCodegenError(f"Kernel {adj.fun_name!r}: array local var_{m.group('lbl')} changes type")
         arrays[m.group("lbl")] = entry
     if not arrays:
-        return lines, set(), set(), {}
+        return lines, _ptr_ref_skip, set(), {}
     if adjoint:
         raise MetalCodegenError(
             f"Kernel {adj.fun_name!r}: reverse mode through arrays built in-kernel (wp.array(ptr=...) or "
@@ -18893,10 +19133,50 @@ def _lower_pointer_arrays(
         # negative-index wraps emitted against the original label).
         out.append(rename_shape.sub(lambda mm: f"{_name(mm.group(1))}_shape[", ln))
     roots = {_name(lbl): root for lbl, (_m, _n, root) in arrays.items() if root is not None}
-    return out, set(arrays), {_name(lbl) for lbl in arrays}, roots
+    return out, set(arrays) | _ptr_ref_skip, {_name(lbl) for lbl in arrays}, roots
 
 
 _ARRAY_CTYPE_ELEM_PAT = re.compile(r"^wp::array_t<\s*(.+?)\s*>$")
+
+_PTR_ARRAY_ATOMIC_PAT = re.compile(
+    r"^(?P<indent>\s*)(?:var_(?P<lhs>\w+)\s*=\s*)?wp::atomic_(?P<op>add|sub)\(\s*var_(?P<arr>"
+    + _PTR_ARRAY_PREFIX
+    + r"\w+)\s*,(?P<args>.*)\)\s*;\s*$"
+)
+
+
+def _lower_pointer_array_atomics(
+    lines: list[str], labels: set[str], roots: dict[str, str]
+) -> tuple[list[str], set[str]]:
+    """``wp.atomic_add`` / ``wp.atomic_sub`` on arrays built in the kernel
+    (``wp.array(ptr=...)``, see :func:`_lower_pointer_arrays`).
+
+    Those are plain ``device T*`` pointers into an argument's buffer, so the
+    update goes through ``wp_pa_atomic_add`` (an atomic view of the element's
+    word) instead of the ``atomic<T>`` typing of an argument. Other atomic
+    ops are left for the caller to refuse. Returns ``(lines, arguments
+    written)``.
+    """
+    out = []
+    written: set[str] = set()
+    for ln in lines:
+        m = _PTR_ARRAY_ATOMIC_PAT.match(ln)
+        if m is None or m.group("arr") not in labels:
+            out.append(ln)
+            continue
+        arr = m.group("arr")
+        args = [a.strip() for a in _split_top_level_args(m.group("args"))]
+        idx, val = args[:-1], args[-1]
+        flat = f"(int)({idx[0]})"
+        for k in range(1, len(idx)):
+            flat = f"({flat}) * {arr}_shape[{k}] + (int)({idx[k]})"
+        if m.group("op") == "sub":
+            val = f"-({val})"
+        lhs = f"var_{m.group('lhs')} = " if m.group("lhs") else ""
+        out.append(f"{m.group('indent')}{lhs}wp_pa_atomic_add(var_{arr} + ({flat}), {val});")
+        if arr in roots:
+            written.add(roots[arr])
+    return out, written
 
 
 def _materialize_for_loop_vars(lines: list[str]) -> list[str]:
@@ -20422,6 +20702,7 @@ def _generate_msl_kernel_uncached(
             **{str(k): v for k, v in _inlined_const_ints.items() if isinstance(v, int)},
         },
         arg_slices=_arg_slice_handoff,
+        view_lines=_rec_pre_view_lines,
     )
 
     if os.environ.get("WARP_METAL_DUMP_IR"):
@@ -20480,6 +20761,10 @@ def _generate_msl_kernel_uncached(
         r"(?:atomic_fetch_(add|sub|min|max|and|or|xor)_explicit|wp_atomic_(min|max|cas|exch))\s*\(\s*&\s*(\w+)\["
     )
     _native_array_ok = {a.label for a in adj.args if _is_array_arg(a)} | ptr_array_labels
+    if ptr_array_labels:
+        forward_lines, _pa_atomic_roots = _lower_pointer_array_atomics(forward_lines, ptr_array_labels, ptr_array_roots)
+        written_arg_names |= _pa_atomic_roots
+        plain_store_arg_names |= _pa_atomic_roots
     for raw in forward_lines:
         for m in _NATIVE_ARRAY_VIEW_ARG_PAT.finditer(raw):
             # Handed to a native snippet as a raw pointer: may be written.
@@ -21343,6 +21628,8 @@ def _generate_msl_kernel_uncached(
         }
         _fl_arrays = {lb for lb, ct in _fl_ctypes.items() if str(ct).startswith("wp::array_t<")}
         _fl_arrays |= {str(a.label) for a in adj.args if a.ctype().startswith("wp::array_t<")}
+        # Array fields of struct arguments (``problems.state_changed``) and arrays built in the kernel.
+        _fl_arrays |= set(_struct_arg_array_fields) | set(ptr_array_labels)
         _flow = _cflow.analyze(
             forward_lines, set(distributed_tiles), set(singleton_tiles), coop_block_n, _fl_repl, _fl_arrays
         )
