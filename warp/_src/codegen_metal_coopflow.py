@@ -224,6 +224,8 @@ class FlowResult:
     mirror: set[str] = field(default_factory=set)
     # Indices of ``tile_store`` lines of replicated tiles (need a block barrier first).
     replicated_stores: list[int] = field(default_factory=list)
+    # Replicated tiles used (other than read by ``tile_extract``) under lane-dependent control flow.
+    divergent_tiles: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -333,6 +335,10 @@ def analyze(
             return
         ops = _tile_ops(t)
         uniform_result = False
+        if div and ops and any(op != "extract" for op, _a in ops):
+            for tok in _TOK_PAT.findall(t):
+                if tok in repl_toks:
+                    res.divergent_tiles.add(tok[4:])
         for op, args in ops:
             first = args[0] if args else ""
             if op == "reduce":

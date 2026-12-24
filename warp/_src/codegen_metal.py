@@ -11074,9 +11074,15 @@ def _plan_smem_alias_groups(
     tile_var_vec_n: dict[str, int],
     reserved_floats: int = 0,
     exclude: set[str] | frozenset = frozenset(),
+    plain_inplace: bool = False,
 ) -> tuple[dict[str, tuple[int, int, int, str]], int]:
     """Threadgroup-resident tiles for the ``tile_reshape`` / ``tile_load_indexed``
     / ``tile_cholesky_inplace`` idiom (mujoco_warp's dense-block Cholesky).
+
+    ``plain_inplace`` also takes a tile that is loaded, factored in place and
+    used as a solve's factor without any reshape (a group of one), and
+    ignores the declarations the inliner leaves in the body for the tiles of
+    ``@wp.func`` bodies. Block kernels use it (mujoco_warp's Newton megakernel).
 
     Extends :func:`_plan_smem_tiles` to *alias groups*: tiles joined by a
     ``tile_reshape`` to a ``tile_shared_t`` (a view of the same storage on
@@ -11141,6 +11147,12 @@ def _plan_smem_alias_groups(
                 continue
             parent.setdefault(dst, dst)
             indexed_lines[idx] = (dst, _label_of(args[-3]))
+        if plain_inplace:
+            m = _SMEM_CHOL_INPLACE_PAT.search(raw.split("//", 1)[0])
+            if m is not None:
+                args = [a.strip() for a in m.group(1).split(",")]
+                if len(args) == 2:
+                    parent.setdefault(_label_of(args[1]), _label_of(args[1]))
 
     groups: dict[str, list[str]] = {}
     for label in parent:
@@ -11152,7 +11164,12 @@ def _plan_smem_alias_groups(
         hit = occ_cache.get(label)
         if hit is None:
             pat = re.compile(r"\bvar_" + re.escape(label) + r"\b")
-            hit = [(i, n) for i, raw in enumerate(forward_lines) if (n := len(pat.findall(raw)))]
+            decl = re.compile(r"^\s*wp_tile_\w+\s+var_" + re.escape(label) + r"\s*;\s*$")
+            hit = [
+                (i, n)
+                for i, raw in enumerate(forward_lines)
+                if (n := len(pat.findall(raw))) and not (plain_inplace and decl.match(raw))
+            ]
             occ_cache[label] = hit
         return hit
 
@@ -21310,6 +21327,9 @@ def _generate_msl_kernel_uncached(
     # flow read a threadgroup copy (``simd_shuffle`` cannot reach a lane that
     # is not executing the same code).
     _tgm_decls: list[str] = []
+    # Whether no tile that every lane holds in full is used under
+    # lane-dependent control flow (the cooperative helpers hold barriers).
+    _block_coop_ok = False
     if coop_block_n > 0 and (distributed_tiles or singleton_tiles or any("wp::tile_" in ln for ln in forward_lines)):
         _fl_ctypes: dict[str, str] = {str(v.label): v.ctype() for v in adj.variables}
         _fl_ctypes.update({lb: ct for lb, ct in _inlined_var_ctypes.items() if lb not in _fl_ctypes})
@@ -21333,6 +21353,7 @@ def _generate_msl_kernel_uncached(
                 _ty = distributed_tiles.get(_m.group(1))
                 if _ty is not None and not _COOP_NATIVE_ELEM_PAT.match(_ty):
                     _flow.mirror.add(_m.group(1))
+        _block_coop_ok = not _flow.divergent_tiles and _coop_plan is not None and not _coop_plan.tid1d
         if _flow.bad:
             raise MetalCodegenError(
                 f"Kernel {adj.fun_name!r}: cannot run as lanes of a block on Metal: " + "; ".join(_flow.bad[:4])
@@ -21880,7 +21901,18 @@ def _generate_msl_kernel_uncached(
     # tentatively cooperative, kept only if the gemm becomes threadgroup-
     # resident below (the factorization itself stays the serial helper).
     _small_coop: tuple[int, str] | None = None
-    for raw in forward_lines if coop_block_n == 0 and not _serial_reverse else ():
+    # A block kernel (distributed-lane model) reaches a factorization only
+    # through a ``@wp.func`` it calls (mujoco_warp's Newton megakernel); its
+    # 32 lanes are one threadgroup like a cooperative kernel's, so the same
+    # helpers apply as long as every lane runs the tile ops together.
+    _block_coop = (
+        coop_block_n == _COOP_BLOCK_DIM
+        and not adjoint
+        and _block_coop_ok
+        and _coop_tiles_enabled()
+        and _threadgroup_tiles_enabled()
+    )
+    for raw in forward_lines if (coop_block_n == 0 and not _serial_reverse) or _block_coop else ():
         for m in _chol_pat_pre.finditer(raw):
             args = [a.strip() for a in m.group(1).split(",")]
             if len(args) >= 5:
@@ -21993,6 +22025,7 @@ def _generate_msl_kernel_uncached(
                 tile_var_vec_n,
                 reserved_floats=pre_coop_chol_n * pre_coop_chol_n + smem_arena_floats,
                 exclude=set(transpose_views.values()) | set(smem_tiles),
+                plain_inplace=coop_block_n > 0,
             )
             for _lb, (_off, _r, _c, _sc) in alias_plan.items():
                 smem_tiles[_lb] = (smem_arena_floats + _off, _r, _c, _sc)
@@ -24140,6 +24173,10 @@ def _generate_msl_kernel_uncached(
         # since their tiles are always ≤ ``coop_chol_n × coop_chol_n``
         # in any kernel that goes cooperative.
         coop_prelude = ["    uint _coop_lane = thread_position_in_threadgroup.x;"]
+        if coop_block_n > 0:
+            # Block kernel: the lanes of a block run along y (x for a 1-D ``wp.tid()``).
+            _lane_axis = "x" if (_coop_plan is not None and _coop_plan.tid1d) else "y"
+            coop_prelude = [f"    uint _coop_lane = thread_position_in_threadgroup.{_lane_axis};"]
         # ``wp_tile_chol_smem`` is the scratch the *by-value* cooperative
         # helpers stage through. When every tile in the kernel became
         # threadgroup-resident nothing references it, and declaring it
@@ -24190,6 +24227,10 @@ def _generate_msl_kernel_uncached(
                     dead_decls.add(f"    wp_tile_{_vr}x{_vc}_{_vs} var_{view};")
             body_lines = [ln for ln in body_lines if ln not in dead_decls]
         body_lines = coop_prelude + body_lines
+    # A block kernel keeps its own launch geometry (one threadgroup per
+    # block, lanes along y) and its lanes are real threads: atomics run per
+    # lane as written. Only the cooperative tile helpers are shared.
+    if is_coop_kernel and coop_block_n == 0:
         # The launcher dispatches cooperative kernels with
         # ``grid=(32 * nworld, ...)`` and ``threadgroup=(32, 1, 1)``,
         # so 32 threads share a worldid. Rewrite worldid lookups
@@ -24547,7 +24588,8 @@ def _generate_msl_kernel_uncached(
         # launches deterministic run-to-run — dropping it with the prologue
         # broke replay-vs-direct bit-exactness on mjwarp G1.
         needs_init_barrier=bool(seeded_outputs),
-        coop_chol_n=coop_chol_n,
+        # A block kernel keeps the block launch geometry (``coop_block_n``).
+        coop_chol_n=coop_chol_n if coop_block_n == 0 else 0,
         coop_block_n=coop_block_n,
         coop_tid1d=bool(_coop_plan is not None and _coop_plan.tid1d),
         init_shadow_packed_outputs=tuple(init_outputs) if use_packed_init_shadows else (),
