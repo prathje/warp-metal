@@ -145,6 +145,7 @@ from warp._src import codegen_metal_texture as _mtex
 from warp._src import codegen_metal_outline as _moutline
 from warp._src import codegen_metal_resident as _mres
 from warp._src import codegen_metal_tiles as _mtiles
+from warp._src import codegen_metal_coopflow as _cflow
 from warp._src.codegen_metal_ast import _STRUCT_DUAL_RESET_MARKER
 from warp._src.codegen_metal_ast import Assign as _AstAssign
 from warp._src.codegen_metal_ast import Builtin as _AstBuiltin
@@ -7983,6 +7984,21 @@ _MISC_MATH_HELPERS: dict[str, str] = {
         "    return compare;\n"
         "}"
     ),
+    # Element of the threadgroup copy of a lane-value tile (see
+    # ``codegen_metal_coopflow.apply_mirrors``).
+    "wp_tgm_read": (
+        "template <typename T>\n"
+        "inline __attribute__((always_inline)) T wp_tgm_read(threadgroup T* p, int i) { return p[i]; }"
+    ),
+    # Read-only view of an atomic-typed array for the ``wp_tile_*_load``
+    # helpers (templated on the source, which they only index).
+    "wp_atomic_src": (
+        "template <typename T>\n"
+        "struct wp_atomic_src {\n"
+        "    device metal::atomic<T>* p;\n"
+        "    inline T operator[](int i) const { return atomic_load_explicit(&p[i], metal::memory_order_relaxed); }\n"
+        "};"
+    ),
     # Unconditional swap; returns the previous value, like Warp's.
     "wp_atomic_exch": (
         "template <typename T>\n"
@@ -14799,6 +14815,16 @@ def _translate_tile_intrinsics(
             # ``(r, c)`` lies inside the source (leading indices included).
             return f"({lead_ok}) && ({r}) >= 0 && ({r}) < {ext_rows} && ({c}) >= 0 && ({c}) < {ext_cols}"
 
+        def _load_src() -> str:
+            # The ``_load`` helpers read ``arr[i]``. An array the kernel also
+            # updates with ``wp.atomic_*`` is bound ``device atomic<T>*``,
+            # which has no plain element read: hand the helper a view whose
+            # ``operator[]`` is a relaxed atomic load (mujoco_warp's Newton
+            # megakernel loads the Hessian tile it accumulated atomically).
+            if arr_name in atomic_output_names:
+                return f"wp_atomic_src<{msl_scalar}>{{{arr}}}"
+            return arr
+
         if is_f64_src and (lhs in distributed_tiles or lhs in smem_tiles):
             raise MetalCodegenError(
                 f"MSL codegen: tile_load from a demoted float64 array into a lane-distributed or "
@@ -14867,7 +14893,7 @@ def _translate_tile_intrinsics(
                     f"var_{lhs}.c[(_tl_i * {cols} + _tl_j) * {vec_n_elem} + _tl_k] = {elem}; }} }}"
                 )
             helper = f"wp_tile_{rows}x{cols}_vec{vec_n_elem}_{msl_scalar}_load"
-            return f"var_{lhs} = {helper}({arr}, {base_expr}, {row_stride}, {row_off}, {col_off})"
+            return f"var_{lhs} = {helper}({_load_src()}, {base_expr}, {row_stride}, {row_off}, {col_off})"
         # Threadgroup-resident destination: load device → smem directly,
         # every lane taking a strided slice, and never materialize a
         # private struct. See ``_emit_tile_cholesky_smem``.
@@ -14924,9 +14950,9 @@ def _translate_tile_intrinsics(
                 f"wp_f64_to_f32({arr}[{base_expr} + _tl_r * ({row_stride}) + _tl_c]){tail}; }} }}"
             )
         if n_rows_expr is None:
-            return f"var_{lhs} = {helper}({arr}, {base_expr}, {row_stride}, {row_off}, {col_off})"
+            return f"var_{lhs} = {helper}({_load_src()}, {base_expr}, {row_stride}, {row_off}, {col_off})"
         return (
-            f"var_{lhs} = {helper}({arr}, {base_expr}, {row_stride}, {row_off}, {col_off}, "
+            f"var_{lhs} = {helper}({_load_src()}, {base_expr}, {row_stride}, {row_off}, {col_off}, "
             f"{n_rows_expr}, {n_cols_expr})"
         )
 
@@ -21185,7 +21211,26 @@ def _generate_msl_kernel_uncached(
         for raw in forward_lines:
             _ctor_labels.update(_COOP_TILE_CTOR_PAT.findall(raw))
         _all_ctypes: dict[str, str] = {str(v.label): v.ctype() for v in adj.variables}
-        _all_ctypes.update(_inlined_var_ctypes)
+        _kernel_tile_labels = {lb for lb, ct in _all_ctypes.items() if _parse_tile_ctype(ct) is not None}
+        _all_ctypes.update({lb: ct for lb, ct in _inlined_var_ctypes.items() if lb not in _all_ctypes})
+        # Tile locals of inlined ``@wp.func`` bodies (see ``codegen_metal_coopflow``).
+        _inl_tile_ctypes = {
+            lb: _parse_tile_ctype(ct)
+            for lb, ct in _all_ctypes.items()
+            if lb not in _kernel_tile_labels and _parse_tile_ctype(ct) is not None
+        }
+        _inl_dist_labels: set[str] = set()
+        if _inl_tile_ctypes:
+            _kernel_dist = {
+                lb
+                for lb in _kernel_tile_labels
+                if not (_coop_plan is not None and (lb in _coop_plan.coldist or lb in _coop_plan.full))
+                and _parse_tile_ctype(_all_ctypes[lb])[2:] == (coop_block_n, 1)
+                and (lb in _ctor_labels or _parse_tile_ctype(_all_ctypes[lb])[1] in _SCALAR_CTYPE_TO_MSL)
+            }
+            _inl_dist_labels = _cflow.classify_inlined_tiles(
+                forward_lines, _inl_tile_ctypes, _kernel_dist, coop_block_n, MetalCodegenError, adj.fun_name
+            )
         for label, ctype in _all_ctypes.items():
             parsed = _parse_tile_ctype(ctype)
             if parsed is None:
@@ -21197,11 +21242,19 @@ def _generate_msl_kernel_uncached(
             # dataflow (a 2-D ``(block_dim, 1)`` load is NOT per-lane).
             if _coop_plan is not None and (label in _coop_plan.coldist or label in _coop_plan.full):
                 continue
-            # ``wp.tile()`` results of any element type, plus every other
-            # 1-D scalar tile of block_dim elements (``tile_load``,
-            # ``tile_from_thread``, scans, maps ...) — see
-            # ``_coop_block_eligible`` for the ops that keep them per-lane.
-            if (label in _ctor_labels and kind == "register") or dtype_ctype in _SCALAR_CTYPE_TO_MSL:
+            # Tiles of inlined ``@wp.func`` bodies were not seen by the
+            # kernel's classification: dataflow decided (a 1-D ``tile_load``
+            # of block_dim elements there is a tile every lane holds in full).
+            if label in _inl_tile_ctypes:
+                if label in _inl_dist_labels:
+                    distributed_tiles[label] = _msl_scalar_type(dtype_ctype)
+                continue
+            # ``wp.tile()`` results of any element type (``tile_extract``
+            # turns their storage to shared), plus every other 1-D scalar
+            # tile of block_dim elements (``tile_load``, ``tile_from_thread``,
+            # scans, maps ...) — see ``_coop_block_eligible`` for the ops
+            # that keep them per-lane.
+            if label in _ctor_labels or dtype_ctype in _SCALAR_CTYPE_TO_MSL:
                 distributed_tiles[label] = _msl_scalar_type(dtype_ctype)
     # Singleton tiles (see ``_CoopPlan.singleton``): label -> element MSL type.
     singleton_tiles: dict[str, str] = {}
@@ -21252,8 +21305,73 @@ def _generate_msl_kernel_uncached(
                 coldist_tiles[label] = (rows, _SCALAR_CTYPE_TO_MSL[parsed[1]])
         coop_full_tiles = set(_coop_plan.full)
 
+    # Lane-flow checks on the inlined body: collectives must run with every
+    # lane active, and lane-value tiles indexed under lane-dependent control
+    # flow read a threadgroup copy (``simd_shuffle`` cannot reach a lane that
+    # is not executing the same code).
+    _tgm_decls: list[str] = []
+    if coop_block_n > 0 and (distributed_tiles or singleton_tiles or any("wp::tile_" in ln for ln in forward_lines)):
+        _fl_ctypes: dict[str, str] = {str(v.label): v.ctype() for v in adj.variables}
+        _fl_ctypes.update({lb: ct for lb, ct in _inlined_var_ctypes.items() if lb not in _fl_ctypes})
+        _fl_repl = {
+            lb
+            for lb, ct in _fl_ctypes.items()
+            if _parse_tile_ctype(ct) is not None
+            and lb not in distributed_tiles
+            and lb not in singleton_tiles
+            and lb not in coldist_tiles
+        }
+        _fl_arrays = {lb for lb, ct in _fl_ctypes.items() if str(ct).startswith("wp::array_t<")}
+        _fl_arrays |= {str(a.label) for a in adj.args if a.ctype().startswith("wp::array_t<")}
+        _flow = _cflow.analyze(
+            forward_lines, set(distributed_tiles), set(singleton_tiles), coop_block_n, _fl_repl, _fl_arrays
+        )
+        # A lane-value tile of a type ``simd_shuffle`` does not take is always
+        # read from its threadgroup copy.
+        for _raw in forward_lines:
+            for _m in re.finditer(r"\bwp::tile_extract\s*\(\s*var_(\w+)\s*,", _raw):
+                _ty = distributed_tiles.get(_m.group(1))
+                if _ty is not None and not _COOP_NATIVE_ELEM_PAT.match(_ty):
+                    _flow.mirror.add(_m.group(1))
+        if _flow.bad:
+            raise MetalCodegenError(
+                f"Kernel {adj.fun_name!r}: cannot run as lanes of a block on Metal: " + "; ".join(_flow.bad[:4])
+            )
+        if _flow.replicated_stores:
+            _rs = set(_flow.replicated_stores)
+            forward_lines = [
+                (f"    {_COOP_SYNC};\n{ln}" if i in _rs else ln) for i, ln in enumerate(forward_lines)
+            ]
+            forward_lines = [part for ln in forward_lines for part in ln.split("\n")]
+        if _flow.mirror:
+            forward_lines, _tgm_decls = _cflow.apply_mirrors(
+                forward_lines, {lb: distributed_tiles[lb] for lb in sorted(_flow.mirror)}, _COOP_LANE, _COOP_SYNC
+            )
+    # Distributed tiles built inside inlined ``@wp.func`` bodies
+    # (``wp.tile_reduce(wp.add, wp.tile(x, preserve_type=True))`` in a helper,
+    # mujoco_warp's megakernel). The inliner declared them at the splice
+    # point as the tile struct of their Warp type, or not at all when the
+    # element type has no tile struct (mat33); each lane holds one element,
+    # so drop those and declare the bare element type with the kernel's
+    # locals, like the kernel-level distributed tiles below.
+    _kernel_labels = {str(v.label) for v in adj.variables}
+    _inl_dist = {
+        lb: ty for lb, ty in distributed_tiles.items() if lb in _inlined_var_ctypes and lb not in _kernel_labels
+    }
+    if _inl_dist:
+        _inl_decl_pat = re.compile(r"^\s*(?:const\s+)?[A-Za-z_][\w:<>,]*(?: [\w:<>,]+)*?\s+var_(\w+)\s*;\s*$")
+
+        def _is_inl_dist_decl(ln: str) -> bool:
+            m = _inl_decl_pat.match(ln)
+            return m is not None and m.group(1) in _inl_dist
+
+        forward_lines = [ln for ln in forward_lines if not _is_inl_dist_decl(ln)]
+
     # --- Local variable declarations -----------------------------------
     body_lines: list[str] = []
+    for _lb, _ty in _inl_dist.items():
+        body_lines.append(f"    {_ty} var_{_lb};")
+    body_lines.extend(_tgm_decls)
     # Set when the body uses 4-D ``wp.tid()`` — the launcher then folds
     # launch dims 2 and 3 into grid z and binds ``__tid4_dim3``.
     uses_tid4 = False
