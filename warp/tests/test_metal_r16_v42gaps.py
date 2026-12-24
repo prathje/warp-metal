@@ -16,7 +16,8 @@
 - tile ops in a branch that compares compile-time constants to false
   (``warp.fem`` dispatch assembly);
 - ``max_blocks`` (not applied on Metal: warns when it would bind);
-- CPU launches that take Metal arrays (wait for the pending Metal work).
+- CPU launches that take Metal arrays (wait for the pending Metal work);
+- bounds-checked loads of vector-element tiles (clipped range copies).
 
 Where a block of one thread (CPU) cannot be the reference, the expected
 values come from NumPy.
@@ -692,6 +693,74 @@ class TestMetalR16V42Gaps(unittest.TestCase):
             """
         )
         _run_with_metal_native(self, snippet, timeout=180)
+
+    def test_vector_tile_load_partly_outside(self):
+        # Bounds-checked loads of vec3 / spatial-vector tiles that reach past
+        # the end of the source read zeros there. 16 x vec6 is the load of
+        # mujoco_warp's dense flex contact Jacobian, whose per-component
+        # range tests kept Apple's compiler busy for minutes.
+        snippet = textwrap.dedent(
+            """
+            import time
+            import numpy as np
+
+            K = 16
+
+            @wp.kernel
+            def k(a6: wp.array2d[wp.spatial_vector], a3: wp.array3d[wp.vec3], off: wp.array[int], n: int,
+                  o6: wp.array2d[wp.spatial_vector], o3: wp.array3d[wp.vec3], osum: wp.array[float]):
+                i = wp.tid()
+                w = i % 3
+                t6 = wp.tile_load(a6[w], shape=K, offset=off[i], bounds_check=True)
+                t3 = wp.tile_load(a3[w], shape=(4, 5), offset=(off[i] // 4, off[i] % 3), bounds_check=True)
+                acc = wp.tile_zeros(shape=K, dtype=wp.vec3)
+                for r in range(n):
+                    acc = wp.tile_map(wp.add, acc, wp.tile_map(wp.spatial_top, t6))
+                    acc = wp.tile_map(wp.add, acc, wp.tile_map(wp.spatial_bottom, t6))
+                wp.tile_store(o6[i], t6)
+                wp.tile_store(o3[i], t3)
+                s = wp.tile_sum(acc)[0]
+                e6 = t6[5]
+                e3 = t3[3, 4]
+                osum[i] = s[0] + s[1] + s[2] + e6[3] + e3[1]
+
+            rng = np.random.default_rng(7)
+            N6, R3, C3 = 21, 9, 6
+            a6n = rng.standard_normal((3, N6, 6)).astype(np.float32)
+            a3n = rng.standard_normal((3, R3, C3, 3)).astype(np.float32)
+            offn = np.array([0, 5, 6, 3, 10, 13, 21, 40, 16, 15, 20, 1], dtype=np.int32)
+            NI = len(offn)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                o6 = wp.zeros((NI, K), dtype=wp.spatial_vector, device=dev)
+                o3 = wp.zeros((NI, 4, 5), dtype=wp.vec3, device=dev)
+                osum = wp.zeros(NI, dtype=float, device=dev)
+                t0 = time.time()
+                wp.launch_tiled(k, dim=[NI], inputs=[wp.array(a6n, dtype=wp.spatial_vector, device=dev),
+                                wp.array(a3n, dtype=wp.vec3, device=dev), wp.array(offn, device=dev), 2, o6, o3, osum],
+                                block_dim=1, device=dev)
+                res[dev] = (o6.numpy(), o3.numpy(), osum.numpy())
+                assert time.time() - t0 < 60.0, f"{dev}: {time.time() - t0:.0f} s"
+            np.testing.assert_array_equal(res["cpu"][0], res["metal:0"][0])
+            np.testing.assert_array_equal(res["cpu"][1], res["metal:0"][1])
+            np.testing.assert_allclose(res["cpu"][2], res["metal:0"][2], rtol=1e-5, atol=1e-5)
+            e6 = np.zeros((NI, K, 6), np.float32)
+            e3 = np.zeros((NI, 4, 5, 3), np.float32)
+            for i, off in enumerate(offn):
+                w = i % 3
+                for r in range(K):
+                    if 0 <= off + r < N6:
+                        e6[i, r] = a6n[w, off + r]
+                for r in range(4):
+                    for c in range(5):
+                        rr, cc = off // 4 + r, off % 3 + c
+                        if 0 <= rr < R3 and 0 <= cc < C3:
+                            e3[i, r, c] = a3n[w, rr, cc]
+            np.testing.assert_array_equal(res["metal:0"][0], e6)
+            np.testing.assert_array_equal(res["metal:0"][1], e3)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=240)
 
     def test_ir_blocks_one_line_braces(self):
         from warp._src.codegen_metal import _IRBlocks  # noqa: PLC0415

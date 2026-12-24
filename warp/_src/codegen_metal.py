@@ -14948,16 +14948,28 @@ def _translate_tile_intrinsics(
                 # of a partial edge tile instead of reading past the array.
                 elem = f"{arr}[{base_expr} + _tl_e + _tl_k]"
                 elem = f"wp_f64_to_f32({elem})" if is_f64_src else elem
+                _copy = (
+                    f"const int _tl_e = ((({row_off}) + _tl_i) * ({row_stride}) + (({col_off}) + _tl_j)) * {vec_n_elem}; "
+                    f"for (int _tl_k = 0; _tl_k < {vec_n_elem}; ++_tl_k) "
+                    f"var_{lhs}.c[(_tl_i * {cols} + _tl_j) * {vec_n_elem} + _tl_k] = {elem};"
+                )
                 if shaped:
-                    elem = (
-                        f"(({_in_src(f'({row_off}) + _tl_i', f'({col_off}) + _tl_j')}) ? {elem} : "
-                        f"{_sc_zero(msl_scalar)})"
+                    # Zero the tile, then copy the part that lies inside the
+                    # source (as the scalar ``_load`` helpers do). A range
+                    # test on every component instead made Apple's compiler
+                    # spend minutes on one 16 x vec6 load once it unrolled
+                    # the loops (mujoco_warp's dense flex contact Jacobian).
+                    return (
+                        f"{{ for (int _tl_z = 0; _tl_z < {rows * cols * vec_n_elem}; ++_tl_z) "
+                        f"var_{lhs}.c[_tl_z] = {_sc_zero(msl_scalar)}; "
+                        f"const int _tl_i1 = ({lead_ok}) ? min({rows}, {ext_rows} - ({row_off})) : 0; "
+                        f"const int _tl_j1 = min({cols}, {ext_cols} - ({col_off})); "
+                        f"for (int _tl_i = max(0, -({row_off})); _tl_i < _tl_i1; ++_tl_i) "
+                        f"for (int _tl_j = max(0, -({col_off})); _tl_j < _tl_j1; ++_tl_j) {{ {_copy} }} }}"
                     )
                 return (
                     f"{{ for (int _tl_i = 0; _tl_i < {rows}; ++_tl_i) for (int _tl_j = 0; _tl_j < {cols}; ++_tl_j) {{ "
-                    f"const int _tl_e = ((({row_off}) + _tl_i) * ({row_stride}) + (({col_off}) + _tl_j)) * {vec_n_elem}; "
-                    f"for (int _tl_k = 0; _tl_k < {vec_n_elem}; ++_tl_k) "
-                    f"var_{lhs}.c[(_tl_i * {cols} + _tl_j) * {vec_n_elem} + _tl_k] = {elem}; }} }}"
+                    f"{_copy} }} }}"
                 )
             helper = f"wp_tile_{rows}x{cols}_vec{vec_n_elem}_{msl_scalar}_load"
             return f"var_{lhs} = {helper}({_load_src()}, {base_expr}, {row_stride}, {row_off}, {col_off})"
