@@ -6,7 +6,8 @@
 - ``wp.tile()`` of a lane value inside a ``@wp.func`` that a block kernel
   calls: reductions (float / int / vec6 / mat33), a scan and indexed reads,
   including reads where not every lane is active;
-- cross-lane tile ops under lane-dependent control flow (refused);
+- callee tile ops the lanes cannot do each on their own (one thread runs
+  the block, as on CPU);
 - an in-place tile Cholesky and solve in a ``@wp.func`` of a block kernel,
   loaded from arrays the kernel also updates with atomics;
 - ``@wp.func_native`` with a tile parameter;
@@ -129,6 +130,17 @@ class TestMetalR16V42Gaps(unittest.TestCase):
                     out = wp.vec3i(b[0], b[1], ends[src])
                 return out
 
+            # mujoco_warp's cone lists: each lane's slot after the lanes before it
+            @wp.func
+            def first_slot(n: int) -> int:
+                prefix = wp.tile_scan_inclusive(wp.tile(n))
+                return wp.untile(prefix) - n
+
+            @wp.kernel
+            def k_untile(a: wp.array2d[int], out: wp.array2d[int]):
+                w, l = wp.tid()
+                out[w, l] = first_slot(int(a[w, l])) + 0 * wp.block_dim()
+
             @wp.kernel
             def k_func(a: wp.array2d[int], n_active: wp.array[int], src: wp.array2d[int], out: wp.array2d[wp.vec3i]):
                 w, l = wp.tid()
@@ -157,6 +169,10 @@ class TestMetalR16V42Gaps(unittest.TestCase):
             dev = "metal:0"
             args = [wp.array(a, device=dev), wp.array(na, device=dev), wp.array(src, device=dev)]
 
+            out = wp.zeros((NW, BD), dtype=int, device=dev)
+            wp.launch_tiled(k_untile, dim=NW, inputs=[args[0], out], block_dim=BD, device=dev)
+            np.testing.assert_array_equal(out.numpy(), cs - a)
+
             out = wp.zeros((NW, BD), dtype=wp.vec3i, device=dev)
             wp.launch_tiled(k_func, dim=NW, inputs=[*args, out], block_dim=BD, device=dev)
             exp = np.zeros((NW, BD, 3), np.int32)
@@ -177,10 +193,17 @@ class TestMetalR16V42Gaps(unittest.TestCase):
         )
         _run_with_metal_native(self, snippet, timeout=180)
 
-    def test_collective_under_lane_dependent_flow_refused(self):
-        snippet = _REFUSED + textwrap.dedent(
+    def test_callee_tile_ops_without_lane_form_run_serially(self):
+        # A kernel is tried as real lanes when a @wp.func it calls exchanges
+        # lane values. Where the inlined body then holds something the lanes
+        # cannot do each on their own (a cross-lane op where the lanes have
+        # parted, a tile every lane holds in full that a lane updates with
+        # its own entries), one thread runs the block, as on CPU.
+        snippet = textwrap.dedent(
             """
             import numpy as np
+
+            N = 12
 
             @wp.func
             def red(x: float) -> float:
@@ -193,30 +216,66 @@ class TestMetalR16V42Gaps(unittest.TestCase):
                 if x > 0.5:
                     out[w, l] = red(x)
 
+            # mujoco_warp's _add_cone_contacts: lanes list their entries, then
+            # each adds its own to the tile that is factored
             @wp.func
-            def copy8(src: wp.array2d[float], dst: wp.array2d[float]):
-                wp.tile_store(dst, wp.tile_load(src, shape=(8, 1), offset=(0, 0)), offset=(0, 0))
+            def add_entries(H: wp.array2d[float], vals: wp.array2d[float], rank: int, x: wp.array[float]):
+                lanes = wp.block_dim()
+                mine = int(0)
+                for e in range(rank, N * N, lanes):
+                    if vals[e // N, e % N] != 0.0:
+                        mine += 1
+                total = wp.tile_scan_inclusive(wp.tile(mine))[lanes - 1]
+                t = wp.tile_load(H, shape=(N, N), storage="shared")
+                if total == 0:
+                    return
+                for it in range((N * N + lanes - 1) // lanes):
+                    e = it * lanes + rank
+                    has = e < N * N
+                    r = int(0)
+                    c = int(0)
+                    v = float(0.0)
+                    if has:
+                        r = e // N
+                        c = e % N
+                        v = vals[r, c]
+                    wp.tile_scatter_add(t, r, c, v, has, False)
+                wp.tile_cholesky_inplace(t, fill_mode="upper", zero_opposite=False)
+                rhs = wp.tile_ones(shape=N, dtype=float)
+                wp.tile_store(x, wp.tile_cholesky_solve(t, rhs, fill_mode="upper"))
 
             @wp.kernel
-            def k_store(a: wp.array3d[float], out: wp.array3d[float]):
+            def k_scatter(H: wp.array3d[float], vals: wp.array3d[float], x: wp.array2d[float]):
                 w, l = wp.tid()
-                s = wp.tile_reduce(wp.add, wp.tile(float(a[w, l, 0])))[0]
-                if a[w, l, 0] > s / 64.0:
-                    copy8(a[w], out[w])
+                add_entries(H[w], vals[w], l, x[w])
 
-            dev = "metal:0"
-            a = wp.array(np.linspace(0.0, 1.0, 64, dtype=np.float32).reshape(2, 32), device=dev)
-            out = wp.zeros((2, 32), dtype=float, device=dev)
-            a3 = wp.array(np.linspace(0.0, 1.0, 64, dtype=np.float32).reshape(2, 32, 1), device=dev)
-            out3 = wp.zeros((2, 32, 1), dtype=float, device=dev)
-            for kern, args in ((k_reduce, [a, out]), (k_store, [a3, out3])):
-                assert refused(
-                    lambda: wp.launch_tiled(kern, dim=2, inputs=args, block_dim=32, device=dev),
-                    "lane-dependent control flow",
-                ), kern.key
+            rng = np.random.default_rng(5)
+            an = rng.random((2, 32)).astype(np.float32)
+            NW = 4
+            Hn = np.tile((4.0 * np.eye(N, dtype=np.float32))[None], (NW, 1, 1))
+            B = rng.standard_normal((NW, N, N)).astype(np.float32) * 0.3
+            Vn = np.triu(np.einsum("wij,wkj->wik", B, B)).astype(np.float32)
+            Vn[3] = 0.0  # a world without entries
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                o = wp.zeros((2, 32), dtype=float, device=dev)
+                wp.launch_tiled(k_reduce, dim=2, inputs=[wp.array(an, device=dev), o], block_dim=32, device=dev)
+                x = wp.zeros((NW, N), dtype=float, device=dev)
+                wp.launch_tiled(k_scatter, dim=NW, inputs=[wp.array(Hn, device=dev), wp.array(Vn, device=dev), x],
+                                block_dim=32, device=dev)
+                res[dev] = (o.numpy(), x.numpy())
+            assert k_reduce._metal_artifact.coop_block_n == 0
+            assert k_scatter._metal_artifact.coop_block_n == 0
+            np.testing.assert_array_equal(res["cpu"][0], res["metal:0"][0])
+            np.testing.assert_allclose(res["cpu"][1], res["metal:0"][1], rtol=1e-4, atol=1e-6)
+            for w in range(3):
+                up = np.triu(Hn[w] + Vn[w]).astype(np.float64)
+                A = up + np.triu(up, 1).T
+                np.testing.assert_allclose(res["metal:0"][1][w], np.linalg.solve(A, np.ones(N)), rtol=1e-4, atol=1e-5)
+            assert np.all(res["metal:0"][1][3] == 0.0)
             """
         )
-        _run_with_metal_native(self, snippet, timeout=180)
+        _run_with_metal_native(self, snippet, timeout=240)
 
     def test_block_kernel_cholesky_in_func(self):
         self._block_kernel_cholesky_in_func("")

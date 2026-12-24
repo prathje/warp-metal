@@ -48,6 +48,8 @@ _DO_END_PAT = re.compile(r"^\}\s*while\s*\(.*\)\s*;$")
 _TILE_OP_PAT = re.compile(r"\bwp::tile_(\w+?)\s*(?:<[^()]*>)?\s*\(")
 _TILE_CTOR_PAT = re.compile(r"^wp::tile\s*<[^()]*>\s*\(")
 _UNTILE_PAT = re.compile(r"\bwp::untile\s*\(")
+# Tile ops that are statements of their own and only read their tile.
+_TILE_READ_OPS = frozenset({"store", "store_indexed", "atomic_add", "atomic_sub", "atomic_add_indexed", "extract"})
 _INPLACE_PAT = re.compile(r"^wp::\w+\s*\(\s*(var_\w+)\s*,(.*)\)\s*;$")
 _TID2D_PAT = re.compile(r"^builtin_tid2d\s*\(\s*(var_\w+)\s*,\s*(var_\w+)\s*\)\s*;$")
 _DIV_PAT = re.compile(r"^wp::(?:div|floordiv)\(\s*(var_\w+)\s*,\s*(var_\w+)\s*\)$")
@@ -198,6 +200,9 @@ def classify_inlined_tiles(
             # local or a function's return value).
             fail("copying a wp.tile() of a lane value to another tile", raw)
         ops = _tile_ops(t)
+        if m is not None and lhs not in inlined_tiles and re.fullmatch(r"wp::untile\s*\(\s*var_\w+\s*\)", rhs):
+            # ``wp.untile(t)``: the lane takes back its own element.
+            continue
         if _UNTILE_PAT.search(t) or not ops:
             fail("this use of a wp.tile() of a lane value", raw)
         for op, args in ops:
@@ -328,6 +333,13 @@ def analyze(
         elif not scopes and tok not in dist_toks:
             taint.discard(tok)
 
+    def lane_built(t: str) -> None:
+        # CUDA has one tile per block. Here every lane holds such a tile in
+        # full, which is the same thing only while all lanes' copies agree.
+        res.bad.append(
+            f"a tile that every lane holds in full is built or updated from a lane's own values (in {t!r})"
+        )
+
     def jump(kind: str) -> None:
         # A lane-dependent break / continue: the lanes part ways until the
         # loop (or the ``do { } while (0)`` of an inlined early return) ends.
@@ -403,7 +415,12 @@ def analyze(
             if uniform_result or block_index(rhs):
                 value = div
             else:
-                value = div or tainted(rhs) or "wp::atomic_" in rhs or "builtin_tid1d(" in rhs or "atomic_" in rhs
+                # Lane-dependent operands (a lane's own value, or one set where
+                # not every lane ran); the place of the assignment alone is not.
+                data = tainted(rhs) or "wp::atomic_" in rhs or "builtin_tid1d(" in rhs or "atomic_" in rhs
+                value = div or data
+                if data and lhs in repl_toks:
+                    lane_built(t)
             set_taint(lhs, value)
             return
         if _DECL_ONLY_PAT.match(t):
@@ -419,6 +436,10 @@ def analyze(
         # statements): what it may write is lane-dependent if anything it
         # reads is, or if it runs under lane-dependent control flow.
         if div or tainted(t) or "atomic_" in t or "builtin_tid" in t:
+            data = tainted(t) or "atomic_" in t or "builtin_tid" in t
+            if data and any(op not in _TILE_READ_OPS and a in repl_toks for op, args in ops for a in args[:1]):
+                # ``tile_scatter_add(t, i, j, v, mask)`` and the like with a lane's own operands.
+                lane_built(t)
             for tok in _TOK_PAT.findall(t):
                 if tok not in sing_toks:
                     set_taint(tok, True)

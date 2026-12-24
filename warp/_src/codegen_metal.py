@@ -21677,7 +21677,9 @@ def _generate_msl_kernel_uncached(
                     _flow.mirror.add(_m.group(1))
         _block_coop_ok = not _flow.divergent_tiles and _coop_plan is not None and not _coop_plan.tid1d
         if _flow.bad:
-            raise MetalCodegenError(
+            # Caught in ``_generate_msl_kernel_cached``, which builds the kernel
+            # in the serial models (one thread runs a block, as on CPU).
+            raise _CoopBlockFallback(
                 f"Kernel {adj.fun_name!r}: cannot run as lanes of a block on Metal: " + "; ".join(_flow.bad[:4])
             )
         if _flow.replicated_stores:
@@ -25422,10 +25424,29 @@ def _store_cached_artifact(key: str, artifact: MetalKernelArtifact) -> None:
 # every test, every process — paid that again before failing.
 
 
+class _CoopBlockFallback(MetalCodegenError):
+    """The lanes of a block cannot each run this kernel (found once its
+    ``@wp.func`` callees are inlined): build it in the serial models instead."""
+
+
 def _codegen_failure_types() -> tuple[type[Exception], ...]:
     from warp._src.codegen_metal_ast import MetalASTParseError  # noqa: PLC0415
 
-    return (MetalCodegenError, MetalASTParseError)
+    # Subclasses first: a cached failure is rebuilt by its type name.
+    return (_CoopBlockFallback, MetalCodegenError, MetalASTParseError)
+
+
+def _coop_block_fall_back(kernel, adj, backward: bool) -> bool:
+    """Leave the distributed-lane model for this kernel: rebuild its IR at
+    one lane per block, as if the classification had declined. Returns
+    ``False`` when the kernel is not in that model."""
+    if getattr(adj, "_metal_coop_block_n", 0) != _COOP_BLOCK_DIM:
+        return False
+    adj._metal_coop_block_n = 0
+    adj._metal_coop_plan = None
+    adj._metal_coop_block_checked = True
+    _build_metal_adj_ir(kernel, adj, 1, backward)
+    return True
 
 
 def _rebuild_codegen_failure(type_name: str, message: str) -> Exception | None:
@@ -25527,28 +25548,41 @@ def _generate_msl_kernel_cached(
     pipeline and ``_artifact_cache_key`` for what invalidates entries.
     """
     adj = _ensure_adj_built(kernel, block_dim=block_dim, enable_backward=adjoint)
-    # The on-disk cache reconstructs arg Vars by looking their labels up in
-    # ``adj.args``, which cannot resolve the synthetic ``adj_<name>`` grad
-    # vars — so backward artifacts are memory-cached only (see
-    # ``_get_or_build_metal_kernel_native``).
-    key = None if adjoint else _artifact_cache_key(kernel, adj)
-    if key is not None:
-        cached = _load_cached_artifact(key, adj)
-        if cached is not None:
-            _touch_artifact_salt_dir(key)
-            if cached.has_print:
-                _handle_metal_print(adj.fun_name)
-            _warn_f64_fp32_transcendentals(kernel, cached.fp32_transcendentals)
-            return cached
-        failed = _load_cached_failure(key)
-        if failed is not None:
-            raise failed
-    try:
-        artifact = _generate_msl_kernel_uncached(kernel, adjoint=adjoint, grad_args=grad_args)
-    except _codegen_failure_types() as exc:
+    for attempt in range(2):
+        # The on-disk cache reconstructs arg Vars by looking their labels up in
+        # ``adj.args``, which cannot resolve the synthetic ``adj_<name>`` grad
+        # vars — so backward artifacts are memory-cached only (see
+        # ``_get_or_build_metal_kernel_native``).
+        key = None if adjoint else _artifact_cache_key(kernel, adj)
         if key is not None:
-            _store_cached_failure(key, exc)
-        raise
+            cached = _load_cached_artifact(key, adj)
+            if cached is not None:
+                _touch_artifact_salt_dir(key)
+                if cached.has_print:
+                    _handle_metal_print(adj.fun_name)
+                _warn_f64_fp32_transcendentals(kernel, cached.fp32_transcendentals)
+                return cached
+            failed = _load_cached_failure(key)
+            if failed is not None:
+                if isinstance(failed, _CoopBlockFallback) and attempt == 0 and _coop_block_fall_back(kernel, adj, adjoint):
+                    continue
+                raise failed
+        try:
+            artifact = _generate_msl_kernel_uncached(kernel, adjoint=adjoint, grad_args=grad_args)
+        except _CoopBlockFallback as exc:
+            # The inlined callees hold tile ops without a per-lane form (the
+            # kernel's own body was classified before inlining). The key
+            # records the block model, so the serial build caches separately.
+            if key is not None:
+                _store_cached_failure(key, exc)
+            if attempt == 0 and _coop_block_fall_back(kernel, adj, adjoint):
+                continue
+            raise
+        except _codegen_failure_types() as exc:
+            if key is not None:
+                _store_cached_failure(key, exc)
+            raise
+        break
     if key is not None:
         _store_cached_artifact(key, artifact)
     _warn_f64_fp32_transcendentals(kernel, artifact.fp32_transcendentals)
