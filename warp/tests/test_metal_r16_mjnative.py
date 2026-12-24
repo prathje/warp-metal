@@ -272,6 +272,54 @@ class TestMetalNativeDouble(unittest.TestCase):
         )
         _run_with_metal_native(self, body)
 
+    def test_bit_scan_builtins_match_cpu(self):
+        # mujoco_warp's ``ctz64`` / ``clz64`` (sparse tile Cholesky) and
+        # Kamino's bit sets: ``long long`` and ``__builtin_*ll``.
+        body = textwrap.dedent(
+            '''
+            import numpy as np
+
+            @wp.func_native("""
+            #if defined(__CUDA_ARCH__)
+            return __ffsll((long long)x) - 1;
+            #else
+            return __builtin_ctzll((unsigned long long)x);
+            #endif
+            """)
+            def ctz64(x: wp.uint64) -> int: ...
+
+            @wp.func_native("return __builtin_clzll((unsigned long long)x);")
+            def clz64(x: wp.uint64) -> int: ...
+
+            @wp.func_native("""
+            long long s = (long long)x;
+            unsigned int lo = (unsigned int)x | 1u;
+            int n = __builtin_popcountll((unsigned long long)x) * 1000 + __builtin_ffsll(s >> 3);
+            return n * 100 + __builtin_clz(lo) + __builtin_ctz(lo) + __builtin_popcount(lo) + __builtin_ffs((int)lo);
+            """)
+            def mix(x: wp.uint64) -> int: ...
+
+            @wp.kernel
+            def k(x: wp.array[wp.uint64], o: wp.array2d[int]):
+                i = wp.tid()
+                o[i, 0] = ctz64(x[i])
+                o[i, 1] = clz64(x[i])
+                o[i, 2] = mix(x[i])
+
+            x = np.random.default_rng(4).integers(1, 2**63, size=1024, dtype=np.uint64)
+            x[:64] = np.uint64(1) << np.arange(64, dtype=np.uint64)
+            x[64:128] = x[64:128] >> np.arange(64, dtype=np.uint64) | np.uint64(1)
+            res = {}
+            for d in ("cpu", "metal:0"):
+                o = wp.zeros((1024, 3), dtype=int, device=d)
+                wp.launch(k, dim=1024, inputs=[wp.array(x, dtype=wp.uint64, device=d)], outputs=[o], device=d)
+                res[d] = o.numpy()
+            np.testing.assert_array_equal(res["cpu"], res["metal:0"])
+            np.testing.assert_array_equal(res["cpu"][:64, 0], np.arange(64))
+            '''
+        )
+        _run_with_metal_native(self, body)
+
     def test_eig3_float64_matches_cpu_bitwise(self):
         # Newton's ``_eig_inertia``: normalize, decompose in float64, scale
         # back. The double config runs 8 Jacobi sweeps instead of 4.

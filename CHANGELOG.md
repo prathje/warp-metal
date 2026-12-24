@@ -9,6 +9,8 @@
 - Support `double` variables in `@wp.func_native` snippets on Metal devices. They are computed in exact emulated
   binary64, bit-identical to the snippet's CPU branch; math functions without an exact emulation raise a
   `MetalCodegenError`.
+- Support `long long` and the `__builtin_ctz`/`clz`/`popcount`/`ffs` families in `@wp.func_native` snippets on Metal
+  devices.
 - Support `wp.eig3()` on `mat33d` values on Metal devices under `warp.config.metal_fp64 = "emulate"`, bit-identical
   to the CPU.
 - Keep Warp tiles resident in Metal threadgroup memory across `tile_load`, `tile_cholesky`,

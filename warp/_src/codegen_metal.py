@@ -17288,6 +17288,34 @@ _NATIVE_PTR_DECL_PAT = re.compile(
     r"(?:float|double|half|int|unsigned|uint|short|ushort|char|uchar|long|ulong|bool|"
     r"u?int(?:8|16|32|64)_t))\s*\*\s*(?=[A-Za-z_]\w*\s*[=;,)\[])"
 )
+# MSL has no ``long long``; its ``long`` is 64-bit, like ``long long`` in C++.
+_NATIVE_LONG_LONG_PAT = re.compile(
+    r"\b(?:(?P<u>unsigned)\s+long\s+long(?:\s+int)?|(?:signed\s+)?long\s+long(?P<u2>\s+unsigned)?(?:\s+int)?)\b"
+)
+# GCC / Clang bit-scan builtins used by the CPU branches (mujoco_warp's
+# ``ctz64`` / ``clz64``, Kamino's bit sets). ``l`` and ``ll`` are 64-bit.
+_NATIVE_BIT_BUILTIN_PAT = re.compile(r"\b__builtin_(ctz|clz|popcount|ffs)(ll|l)?(?=\s*\()")
+_NATIVE_BIT_BUILTINS_MSL = """\
+#ifndef WP_METAL_NATIVE_BIT_BUILTINS
+#define WP_METAL_NATIVE_BIT_BUILTINS
+inline int wp_bits_ctz32(uint x) { return int(metal::ctz(x)); }
+inline int wp_bits_ctz64(ulong x) { return int(metal::ctz(x)); }
+inline int wp_bits_clz32(uint x) { return int(metal::clz(x)); }
+inline int wp_bits_clz64(ulong x) { return int(metal::clz(x)); }
+inline int wp_bits_popcount32(uint x) { return int(metal::popcount(x)); }
+inline int wp_bits_popcount64(ulong x) { return int(metal::popcount(x)); }
+inline int wp_bits_ffs32(uint x) { return x == 0u ? 0 : int(metal::ctz(x)) + 1; }
+inline int wp_bits_ffs64(ulong x) { return x == 0ul ? 0 : int(metal::ctz(x)) + 1; }
+#endif
+"""
+
+
+def _native_lower_integer_names(body: str) -> str:
+    """Spell ``long long`` and the bit-scan builtins the MSL way."""
+    body = _NATIVE_LONG_LONG_PAT.sub(lambda m: "ulong" if m.group("u") or m.group("u2") else "long", body)
+    return _NATIVE_BIT_BUILTIN_PAT.sub(lambda m: f"wp_bits_{m.group(1)}{'64' if m.group(2) else '32'}", body)
+
+
 # ``double`` locals in a snippet (Newton's MuJoCo ``_quat_rotate_exact``). MSL
 # has no binary64, and substituting ``float`` would silently drop the precision
 # the author asked for, so ``double`` becomes ``wp_native_f64``: the exact
@@ -17589,7 +17617,7 @@ def _native_snippet_call(fn_overload, caller_args, return_value_dst):
         f"{fn_overload.native_snippet}|{','.join(params)}|{ret_msl}".encode(), usedforsecurity=False
     ).hexdigest()[:10]
     name = f"{_NATIVE_SNIPPET_PREFIX}{fn_overload.native_func}_{digest}"
-    body = _native_lower_double(fn_overload.native_snippet, key)
+    body = _native_lower_integer_names(_native_lower_double(fn_overload.native_snippet, key))
     body = _NATIVE_REINTERPRET_WRITE_PAT.sub(r"reinterpret_cast<thread \1&>\2", body)
     if array_labels:
         # ``(T*)arr.data + off``: an unqualified pointer is ``thread`` in
@@ -17630,6 +17658,8 @@ def _emit_referenced_user_funcs(source: str) -> str:
         parts.append(_NATIVE_SNIPPET_SHIMS)
         if any(_NATIVE_WP_NAME_PAT.search(_NATIVE_SNIPPET_DEFS[n]) for n in native):
             parts.append(_NATIVE_WP_COMPAT_MSL)
+        if any("wp_bits_" in _NATIVE_SNIPPET_DEFS[n] for n in native):
+            parts.append(_NATIVE_BIT_BUILTINS_MSL)
         if any(_NATIVE_F64_TYPE in _NATIVE_SNIPPET_DEFS[n] for n in native):
             parts.append(_NATIVE_F64_MSL)
         parts.append(_NATIVE_ARRAY_VIEW_MSL)
