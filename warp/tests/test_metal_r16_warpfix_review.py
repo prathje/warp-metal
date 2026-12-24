@@ -119,5 +119,39 @@ class TestMetalBlockDimLanesReview(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=300)
 
 
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalTilesReview(unittest.TestCase):
+    def test_checked_loads_compile_for_every_shape(self):
+        # 256 elements and less also kept the compiler busy: one 4x64 load,
+        # two 4x24 loads, twenty-four 4x4 loads. The timeout is the test.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+
+            def make(R, C, K):
+                @wp.kernel(module="unique", enable_backward=False)
+                def k(x: wp.array3d[float], o: wp.array2d[float]):
+                    a, b = wp.tid()
+                    t = wp.tile_zeros(shape=(R, C), dtype=float)
+                    for i in range(wp.static(K)):
+                        t += wp.tile_load(x[i], shape=(R, C), offset=(a * R, b * C))
+                    wp.tile_store(o, t, offset=(a * R, b * C))
+                return k
+
+            for R, C, K in ((4, 64, 1), (4, 24, 2), (8, 32, 2), (4, 4, 24)):
+                x = np.random.default_rng(0).normal(size=(K, R + 3, C + 2)).astype(np.float32)
+                res = {}
+                k = make(R, C, K)
+                for dev in ("cpu", "metal:0"):
+                    o = wp.zeros((R + 3, C + 2), dtype=float, device=dev)
+                    wp.launch_tiled(k, dim=[2, 2], inputs=[wp.array(x, device=dev), o], block_dim=32, device=dev)
+                    res[dev] = o.numpy()
+                np.testing.assert_allclose(res["metal:0"], res["cpu"], atol=1e-5, err_msg=str((R, C, K)))
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=120)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
