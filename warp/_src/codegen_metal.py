@@ -18024,6 +18024,8 @@ class MetalKernelArtifact:
     lane_tile_atomics: bool = False
     # ``wp.block_dim()`` (lowered to 1, so lane-strided loops run serially).
     lane_uses_block_dim: bool = False
+    # ... and lane 0 alone does the whole block's work, see ``_lane_strides_blocks``.
+    lane_strided: bool = False
     # Adjoint artifact of a kernel with tile stores: their adjoints consume
     # (read, then zero) the stored array's gradient once per block.
     lane_tile_store_adjoint: bool = False
@@ -24027,6 +24029,7 @@ def _generate_msl_kernel_uncached(
         lane_scalar_atomics=_ir_matches(adj, _SCALAR_ATOMIC_IR_PAT),
         lane_tile_atomics=_ir_matches(adj, _TILE_ATOMIC_IR_PAT),
         lane_uses_block_dim=_ir_matches(adj, _BLOCK_DIM_IR_PAT),
+        lane_strided=_ir_matches(adj, _BLOCK_DIM_IR_PAT) and _lane_strides_blocks(adj),
         lane_tile_store_adjoint=adjoint and _ir_matches(adj, _TILE_STORE_IR_PAT),
         lane_value_tile=coop_block_n == 0 and not _lane_unfold and _lane_value_tile_crosses_lanes(adj),
         tile_block_fold=not _lane_unfold
@@ -27634,6 +27637,146 @@ def _lane_tid_arity(adj) -> int:
     return 0
 
 
+_RANGE_CALL_PAT = re.compile(r"^var_(\w+)\s*=\s*wp::range\(([^()]*)\);$")
+_BINARY_CALL_PAT = re.compile(r"^var_(\w+)\s*=\s*wp::(add|sub|copy|int32|int)\(\s*(\w+)\s*(?:,\s*(\w+)\s*)?\);$")
+_COMPARE_EQ_PAT = re.compile(r"^var_(\w+)\s*=\s*\(\s*(\w+)\s*==\s*(\w+)\s*\);$")
+_JUMP_PAT = re.compile(r"\bgoto\s+(\w+)\s*;|\breturn\b")
+
+
+def _lane_strides_blocks(adj) -> bool:
+    """Whether running lane 0 alone with ``wp.block_dim() == 1`` does the work of a whole block.
+
+    True only for the CUDA lane-partition idiom: the lane is read solely as
+    the start of ``range(lane, n, wp.block_dim())`` loops (plus an offset that
+    is the same on every lane) and in ``if lane == 0:`` /
+    ``if lane == wp.block_dim() - 1:`` guards, ``wp.block_dim()`` solely as
+    that step and in that guard, and scalar atomics run only inside such a
+    loop or guard. Any other use, above all index arithmetic like
+    ``block * wp.block_dim() + lane``, needs the real lanes. A conservative
+    single pass over the forward IR: whatever it does not recognise is False.
+    """
+    lines = [
+        ln.strip()
+        for block in getattr(adj, "blocks", None) or ()
+        for ln in block.body_forward
+        if ln.strip() and not ln.lstrip().startswith("//")
+    ]
+    for func in getattr(adj, "called_user_functions", None) or ():
+        func_adj = getattr(func, "adj", None)
+        if func_adj is not None and (
+            _ir_matches(func_adj, _BLOCK_DIM_IR_PAT) or _ir_matches(func_adj, re.compile(r"\bbuiltin_tid\d?d?\s*\("))
+        ):
+            return False
+    const = {f"var_{v.label}": v.constant for v in adj.variables if v.constant is not None}
+    text = "\n".join(lines)
+    # Kinds: lane (plus a uniform offset) / width / last lane / one-lane guard
+    # / lane-strided range. Unlisted names hold uniform values or loop work.
+    kind: dict[str, str] = {}
+    # Open regions: ("strided" | "guard" | "", closing goto label or None).
+    regions: list[tuple[str, str | None]] = []
+    pending: str | None = None
+    for i, ln in enumerate(lines):
+        m = _TID_ARGS_PAT.search(ln)
+        if m is not None:
+            kind[[a.strip() for a in m.group(2).split(",")][int(m.group(1)) - 1]] = "lane"
+            continue
+        m = re.match(r"^(var_\w+)\s*=\s*builtin_block_dim\s*\(\s*\);$", ln)
+        if m is not None:
+            kind[m.group(1)] = "width"
+            continue
+        m = re.match(r"^start_((?:for|while)_\w+):", ln)
+        if m is not None:
+            label = f"end_{m.group(1)}"
+            nxt = re.search(r"iter_cmp\((var_\w+)\)", lines[i + 1]) if i + 1 < len(lines) else None
+            strided = nxt is not None and kind.get(nxt.group(1)) == "range"
+            regions.append(("strided" if strided else "", label))
+            pending = label
+            continue
+        if regions and regions[-1][1] is not None and ln.startswith(f"{regions[-1][1]}:"):
+            regions.pop()
+            continue
+        if ln.startswith("}"):
+            if not regions or regions[-1][1] is not None:
+                return False
+            was_guard = regions.pop()[0] == "guard"
+            if was_guard and ("else" in ln or (i + 1 < len(lines) and lines[i + 1].startswith("else"))):
+                return False
+            if ln.endswith("{"):
+                regions.append(("", None))
+            continue
+        jump = _JUMP_PAT.search(ln)
+        if jump is not None:
+            if pending is not None and jump.group(1) == pending:
+                pending = None  # the loop's own exit test
+                if not any(v in kind and kind[v] != "range" for v in re.findall(r"\bvar_\w+\b", ln)):
+                    continue
+                return False
+            # Leaving a guard or a strided loop early skips work of other lanes.
+            left = regions
+            if jump.group(1) is not None:
+                back = jump.group(1).startswith("start_")
+                own = "end_" + jump.group(1).split("_", 1)[1]
+                at = next((j for j, r in enumerate(regions) if r[1] == own), 0)
+                left = regions[at + 1 :] if back else regions[at:]
+            if any(r[0] for r in left):
+                return False
+        used = {v for v in re.findall(r"\bvar_\w+\b", ln) if v in kind}
+        if ln.endswith("{"):
+            m = re.match(r"^if \((var_\w+)\) \{$", ln)
+            if m is not None and kind.get(m.group(1)) == "guard":
+                regions.append(("guard", None))
+                continue
+            if used:
+                return False
+            regions.append(("", None))
+            continue
+        if _SCALAR_ATOMIC_IR_PAT.search(ln) and not any(r[0] for r in regions):
+            return False
+        if not used:
+            continue
+        m = _RANGE_CALL_PAT.match(ln)
+        if m is not None:
+            args = [a.strip() for a in m.group(2).split(",")]
+            if len(args) != 3 or [kind.get(a) for a in args] [1:] != [None, "width"] or kind.get(args[0]) not in ("lane", "lane_offset"):
+                return False
+            kind[f"var_{m.group(1)}"] = "range"
+            continue
+        m = re.match(r"^var_\w+\s*=\s*wp::iter_next\((var_\w+)\);$", ln)
+        if m is not None and kind[m.group(1)] == "range":
+            continue
+        if "iter_cmp(" in ln:
+            continue
+        m = _BINARY_CALL_PAT.match(ln)
+        if m is not None:
+            op, a, b = m.group(2), m.group(3), m.group(4)
+            ka, kb = kind.get(a), kind.get(b)
+            if op in ("copy", "int", "int32") and b is None and ka in ("lane", "width"):
+                new = ka
+            elif op == "add" and {ka, kb} in ({"lane", None}, {"lane_offset", None}):
+                new = "lane_offset"
+            elif op == "sub" and ka == "width" and const.get(b) == 1:
+                new = "last"
+            else:
+                return False
+            lhs = f"var_{m.group(1)}"
+            # A reassigned copy (``i = lane; i += width``) is not a plain lane.
+            if re.search(rf"\bwp::assign\(\s*{lhs}\b", text):
+                return False
+            kind[lhs] = new
+            continue
+        m = _COMPARE_EQ_PAT.match(ln)
+        if m is not None:
+            a, b = m.group(2), m.group(3)
+            if kind.get(a) != "lane":
+                a, b = b, a
+            zero = b in const and not isinstance(const[b], bool) and const[b] == 0
+            if kind.get(a) == "lane" and (kind.get(b) == "last" or (b not in kind and zero)):
+                kind[f"var_{m.group(1)}"] = "guard"
+                continue
+        return False
+    return True
+
+
 class _TiledLaunchDim(list):
     """The launch dims ``wp.launch_tiled`` builds on Metal: its trailing lane dim is implicit.
 
@@ -27660,13 +27803,14 @@ def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
     kernel neither reads the lane nor runs scalar atomics (stores of values
     that do not depend on the lane are the same from every lane). Otherwise
     each lane runs as its own one-thread block, exactly as on CPU, unless
-    the kernel calls ``wp.block_dim()``: that lowers to 1, so the fold keeps
-    running CUDA-style lane-strided loops (``range(lane, n, wp.block_dim())``)
-    serially on lane 0, as before.
+    the kernel calls ``wp.block_dim()``. That lowers to 1, so the fold is
+    right for CUDA-style lane-strided loops (``range(lane, n,
+    wp.block_dim())``, see ``_lane_strides_blocks``), which lane 0 then runs
+    in full; any other use of the width raises.
 
     Raises :class:`MetalCodegenError` where neither model is faithful.
     """
-    if isinstance(dim, _TiledLaunchDim) or getattr(artifact, "lane_uses_block_dim", False):
+    if isinstance(dim, _TiledLaunchDim):
         return True
     reads_lane = getattr(artifact, "lane_tid_arity", 0) == len(dims)
     if not reads_lane and not getattr(artifact, "lane_scalar_atomics", False):
@@ -27676,6 +27820,16 @@ def _lane_dim_folds(kernel, artifact, dim, dims: tuple, block_dim: int) -> bool:
         f"Kernel '{kernel.key}' is a tile kernel launched with an explicit lane dim "
         f"(dim={tuple(dims)}, block_dim={block_dim}) and {what}, so every lane must run its scalar code."
     )
+    if getattr(artifact, "lane_uses_block_dim", False):
+        if getattr(artifact, "lane_strided", False):
+            return True
+        raise MetalCodegenError(
+            f"{where} It also calls wp.block_dim() other than as the step of range(lane, n, wp.block_dim()) loops "
+            "(e.g. in index arithmetic like block * wp.block_dim() + lane, or with scalar atomics outside such "
+            "loops). Metal runs this kernel one thread per block with wp.block_dim() == 1, so lanes would "
+            "silently be dropped or alias. Pass the block width as a kernel argument or constant instead of "
+            "wp.block_dim(), or use wp.launch_tiled with lane-strided loops."
+        )
     if getattr(artifact, "coop_chol_n", 0):
         raise MetalCodegenError(
             f"{where} Metal runs this kernel's tile_cholesky cooperatively across the block's threads with "
