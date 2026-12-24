@@ -406,78 +406,56 @@ def _rewrite_subscripts(
     return "".join(out)
 
 
+# Braces, and the text in which a brace does not count (comments, strings,
+# preprocessor lines with continuations).
+_BRACE_TOKEN = re.compile(
+    r"//[^\n]*|/\*.*?(?:\*/|\Z)|\"(?:\\.|[^\"\\])*\"|^[ \t]*#(?:\\.|[^\n\\])*|[{}]", re.DOTALL | re.MULTILINE
+)
+
+
 def _function_bodies(source: str) -> list[tuple[int, int, int]]:
     """``(params_open, body_open, body_close)`` indices (the ``(`` of the
     parameter list and the braces of the body) of the top-level function
     definitions in ``source``."""
     bodies: list[tuple[int, int, int]] = []
     depth = 0
-    i = 0
-    n = len(source)
-    open_at = -1
-    params_at = -1
-    line_start = True
-    while i < n:
-        ch = source[i]
-        if line_start and ch == "#":
-            # preprocessor line (with continuations)
-            while i < n and not (source[i] == "\n" and source[i - 1] != "\\"):
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            j = source.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-            continue
-        if ch == '"':
-            j = i + 1
-            while j < n and source[j] != '"':
-                j += 2 if source[j] == "\\" else 1
-            i = j + 1
-            continue
-        if ch == "\n":
-            line_start = True
-            i += 1
-            continue
-        if not ch.isspace():
-            line_start = False
-        if ch == "{":
+    open_at = params_at = -1
+    for m in _BRACE_TOKEN.finditer(source):
+        token = m.group(0)
+        if token == "{":
             if depth == 0:
-                k = i - 1
-                while k >= 0 and source[k].isspace():
-                    k -= 1
-                is_func = False
-                j = -1
-                if k >= 0 and source[k] == ")":
-                    # identifier before the matching "("
-                    d = 0
-                    j = k
-                    while j >= 0:
-                        if source[j] == ")":
-                            d += 1
-                        elif source[j] == "(":
-                            d -= 1
-                            if d == 0:
-                                break
-                        j -= 1
-                    before = source[max(0, j - 200) : j]
-                    w = re.search(r"([A-Za-z_]\w*)\s*$", before)
-                    is_func = (bool(w) and w.group(1) not in _KEYWORDS) or bool(
-                        re.search(r"\boperator\s*[^\w\s(]+\s*$", before)
-                    )
-                open_at = i if is_func else -1
-                params_at = j
+                params_at = _parameters_before(source, m.start())
+                open_at = m.start() if params_at >= 0 else -1
             depth += 1
-        elif ch == "}":
+        elif token == "}":
             depth -= 1
             if depth == 0 and open_at >= 0:
-                bodies.append((params_at, open_at, i))
+                bodies.append((params_at, open_at, m.start()))
                 open_at = -1
-        i += 1
     return bodies
+
+
+def _parameters_before(source: str, brace: int) -> int:
+    """Index of the ``(`` of the parameter list if ``brace`` opens a function body, else -1."""
+    k = brace - 1
+    while k >= 0 and source[k].isspace():
+        k -= 1
+    if k < 0 or source[k] != ")":
+        return -1
+    depth = 0
+    while k >= 0:
+        if source[k] == ")":
+            depth += 1
+        elif source[k] == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        k -= 1
+    before = source[max(0, k - 200) : k]
+    word = re.search(r"([A-Za-z_]\w*)\s*$", before)
+    if (word and word.group(1) not in _KEYWORDS) or re.search(r"\boperator\s*[^\w\s(]+\s*$", before):
+        return k
+    return -1
 
 
 # ---------------------------------------------------------------------------
@@ -752,13 +730,10 @@ class _Types:
 
 def _match_brace(source: str, open_idx: int) -> int:
     depth = 0
-    for i in range(open_idx, len(source)):
-        if source[i] == "{":
-            depth += 1
-        elif source[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return i
+    for m in re.compile(r"[{}]").finditer(source, open_idx):
+        depth += 1 if m.group(0) == "{" else -1
+        if depth == 0:
+            return m.start()
     return -1
 
 
