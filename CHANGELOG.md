@@ -112,9 +112,6 @@
   ones, `wp.cast()`, `wp.tile_load_indexed()` of vector elements, `wp.tile_reduce()` over a one-element tile of
   struct values, array variables selected by `wp.where()`, `wp.tile_empty()`, and
   `wp.tile_cholesky_inplace(..., zero_opposite=False)`.
-- Add `warp.config.metal_deterministic_cpu_fallback` (off by default): kernels with atomic operations in
-  deterministic mode (`warp.config.deterministic`, module option `"deterministic"`), which raise on Metal devices,
-  then run on the CPU on the same arrays with a warning. Tile kernels and launches inside a graph capture still raise.
 
 ### Fixed
 
