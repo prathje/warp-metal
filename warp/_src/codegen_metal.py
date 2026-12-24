@@ -25038,6 +25038,8 @@ def _codegen_source_hash() -> str:
             _mtex.__file__,
             _locals_mod.__file__,
             _moutline.__file__,
+            _mres.__file__,
+            _cflow.__file__,
         ):
             with open(mod_file, "rb") as f:
                 h.update(f.read())
