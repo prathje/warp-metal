@@ -2028,6 +2028,10 @@ def check_unassigned_struct_array_fields(
     The same holds for ``g = structs[i]; if c: g.v = a``: on the other path
     ``g.v`` is the element's array, not ``a``. There every read is wrong, so
     any load of the field raises while the loaded value may be in place.
+
+    Only fields that an array store reaches are checked. ``s = S(); if c: s =
+    structs[i]`` without one selects between the element and an empty struct
+    and is lowered exactly.
     """
     from warp._src.codegen import Struct  # noqa: PLC0415
     from warp._src.codegen_metal import MetalCodegenError, _is_array_arg_type  # noqa: PLC0415
@@ -2057,13 +2061,18 @@ def check_unassigned_struct_array_fields(
         m = _ASSIGN_VOID_PAT.match(n.raw)
         if m and m.group("dst") in fields:
             copies.append((m.group("dst"), m.group("src")))
+        m = _ASSIGN_CALL_PAT.match(n.raw)
+        if m and m.group("lhs") in fields and m.group("fn") == "where":
+            arms = [x.strip() for x in _split_top_level_args(m.group("args"))][1:]
+            copies.extend((m.group("lhs"), a[4:]) for a in arms if a.startswith("var_"))
     size = -1
     while size != len(stored):
         size = len(stored)
         stored |= {(dst, f) for dst, src in copies for f in fields[dst] if (src, f) in stored}
     # State: ``(struct, field)`` / ``(array, None)`` that may be unassigned, and
     # ``(struct, field, "loaded")`` that may still hold the array the struct was
-    # loaded with (only a conflict for ``stored`` fields). ``None`` in place of a set marks unreachable code.
+    # loaded with. Both only matter for ``stored`` fields. ``None`` in place of
+    # a set marks unreachable code.
 
     def merge(a, b):
         if a is None or b is None:
@@ -2079,7 +2088,8 @@ def check_unassigned_struct_array_fields(
         )
 
     def unset(st: set, label: str) -> bool:
-        return label in empty_labels or (label, None) in st or (label in ptrs and ptrs[label] in st)
+        key = ptrs.get(label)
+        return label in empty_labels or (label, None) in st or (key in stored and key in st)
 
     def set_loaded(st: set, label: str, f: str, loaded: bool) -> None:
         (st.add if loaded else st.discard)((label, f, "loaded"))
