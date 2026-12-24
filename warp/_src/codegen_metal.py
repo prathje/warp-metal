@@ -8531,6 +8531,10 @@ _TILE_SCALAR_ALT = "|".join(_MSL_PREFIX_TO_SAME)
 _TILE_NAME_PAT = re.compile(rf"\bwp_tile_(\d+)x(\d+)_({_TILE_SCALAR_ALT})(?![\w])")
 
 
+# Largest tile (elements) whose bounds-checked load may be unrolled.
+_CHECKED_LOAD_UNROLL_MAX = 256
+
+
 def _emit_tile_struct(rows: int, cols: int, msl_scalar: str) -> str:
     """Emit the MSL declaration for a tile struct + load/store helpers.
 
@@ -8580,14 +8584,26 @@ def _emit_tile_struct(rows: int, cols: int, msl_scalar: str) -> str:
     # length not a multiple of the tile size) is the common case; without
     # the guard the load runs past the end of the row and silently mixes in
     # neighbouring data.
+    #
+    # Each element is a conditional device read, i.e. a branch. Apple's
+    # compiler unrolls inner loops of up to ~96 iterations and its back end is
+    # superlinear in the number of branches: a single 16x32 load takes 5 s, a
+    # 16x64 or 32x32 one spins MTLCompilerService for hours at GBs of memory
+    # (warp-nn's element-wise ops and GRU / LSTM cells). Rolled, they build in
+    # well under a second. Smaller tiles keep the compiler's choice.
+    roll = "#pragma clang loop unroll(disable)" if rows * cols > _CHECKED_LOAD_UNROLL_MAX else None
     parts.append("template <typename T>")
     parts.append(
         f"inline {name} {name}_load(T arr, int base, int row_stride, int row_off, int col_off, "
         "int n_rows, int n_cols) {"
     )
     parts.append(f"    {name} t;")
+    if roll:
+        parts.append(f"    {roll}")
     parts.append(f"    for (int i = 0; i < {rows}; ++i) {{")
     parts.append("        int r = row_off + i;")
+    if roll:
+        parts.append(f"        {roll}")
     parts.append(f"        for (int j = 0; j < {cols}; ++j) {{")
     parts.append("            int c = col_off + j;")
     parts.append("            bool in_range = r >= 0 && r < n_rows && c >= 0 && c < n_cols;")
