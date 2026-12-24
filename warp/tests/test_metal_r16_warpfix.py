@@ -471,5 +471,82 @@ class TestMetalStructArrayFields(unittest.TestCase):
         _run_with_metal_native(self, snippet, timeout=120)
 
 
+@unittest.skipUnless(_is_apple_silicon(), "Metal backend requires macOS / Apple Silicon")
+@unittest.skipUnless(_has_mlx(), "MLX is not installed (required for Metal backend)")
+class TestMetalBsrCompress(unittest.TestCase):
+    """``bsr_compress`` had no Metal path (Newton particle surfaces, implicit MPM, wp.fem)."""
+
+    def test_matches_cpu_and_replays(self):
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            import warp.sparse as sp
+
+            rng = np.random.default_rng(0)
+            modes = [
+                {"inplace": inplace, "topology": topology, "structure_only": structure}
+                for inplace, structure in ((True, False), (False, False), (False, True))
+                for topology in ("compact", "padded")
+            ]
+
+            def make(dev, nrow, ncol, blk, off, cnt, cols, vals):
+                block_type = float if blk == (1, 1) else wp.types.matrix(shape=blk, dtype=float)
+                m = sp.bsr_zeros(nrow, ncol, block_type, device=dev)
+                m.nnz = len(cols)
+                m.offsets = wp.array(off, dtype=int, device=dev)
+                m.columns = wp.array(cols, dtype=int, device=dev)
+                m.values = wp.array(vals.reshape(-1) if blk == (1, 1) else vals, dtype=block_type, device=dev)
+                if cnt is not None:
+                    m.row_counts = wp.array(cnt, dtype=int, device=dev)
+                return m
+
+            def rows(m, with_values):
+                off = m.offsets.numpy()
+                cnt = np.diff(off) if m.row_counts is None else m.row_counts.numpy()
+                active = np.concatenate([np.arange(o, o + c) for o, c in zip(off, cnt)]).astype(int)
+                out = [off, cnt, m.columns.numpy()[active]]
+                return out + ([m.values.numpy()[active]] if with_values else [])
+
+            for case in range(12):
+                nrow, ncol = int(rng.integers(1, 40)), [3, 40, 2_000_000_000][case % 3]
+                blk = [(1, 1), (2, 3)][case % 2]
+                sizes = rng.integers(0, 12, nrow) * (rng.random(nrow) < 0.7)
+                sizes[0] = 100
+                off = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int32)
+                n = int(off[-1])
+                cols = rng.integers(0, min(ncol, 20), n).astype(np.int32)
+                bad = rng.random(n) < 0.15
+                cols[bad] = rng.choice([-1, ncol, 2**31 - 1], bad.sum())
+                vals = rng.normal(size=(n, *blk)).astype(np.float32)
+                vals[rng.random(n) < 0.2] = 0
+                cnt = np.array([rng.integers(0, s + 1) for s in sizes], dtype=np.int32) if case % 4 > 1 else None
+                for mode in modes:
+                    for prune in (True, False):
+                        res = []
+                        for dev in ("cpu", "metal:0"):
+                            m = make(dev, nrow, ncol, blk, off, cnt, cols, vals)
+                            sp.bsr_compress(m, prune_numerical_zeros=prune, **mode)
+                            res.append(rows(m, not mode["structure_only"]))
+                        for a, b in zip(*res):
+                            np.testing.assert_array_equal(a, b, err_msg=f"{case} {mode} prune={prune}")
+
+            # recorded, not run at capture time; replays on the current data
+            m = make("metal:0", 2, 4, (1, 1), [0, 3, 6], None, [2, 0, 2, 1, 1, 3], np.arange(1, 7, dtype=np.float32))
+            with wp.ScopedDevice("metal:0"):
+                with wp.ScopedCapture() as capture:
+                    sp.bsr_compress(m, inplace=True)
+            np.testing.assert_array_equal(m.offsets.numpy(), [0, 3, 6])
+            m.offsets.assign(np.array([0, 4, 6], dtype=np.int32))
+            m.columns.assign(np.array([3, 1, 3, 7, 0, 2], dtype=np.int32))
+            m.values.assign(np.array([1, 2, 3, 9, 5, 0], dtype=np.float32))
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(m.offsets.numpy(), [0, 2, 3])
+            np.testing.assert_array_equal(m.columns.numpy()[:3], [1, 3, 0])
+            np.testing.assert_array_equal(m.values.numpy()[:3], [2, 4, 5])
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=300)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
