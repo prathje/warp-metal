@@ -44,6 +44,10 @@ normally. Two shapes, both reproduced in plain MSL without Warp
    Warp's tile kernels did this: ``wp.tile_store`` of a tile that a run-time
    loop had read stored zeros.
 
+4. Shape 1 with many small arrays instead of a large one, e.g. 15 private 3x3
+   tiles (540 bytes, none above 36) in one kernel; two of about 830 random
+   tile kernels. See :data:`CROWD_MIN_TOTAL_BYTES`.
+
 All go away when no access to the array has a compile-time constant offset.
 For sources holding such an array :func:`guard` therefore indexes every
 subscript of every private array / array-holding struct of 128 bytes or more
@@ -87,6 +91,14 @@ import re
 # miscompiled: arrays of 33+ floats in addressable memory (stale constant-offset
 # loads), arrays of 32+ floats split into registers once ~100 scalars are live.
 GUARD_MIN_AGGREGATE_BYTES = 128
+# Many small arrays split into registers fail like one large one: kernels with
+# seven to fifteen 3x3 tiles (252 to 540 bytes) or seven 4x4 tiles (448 bytes)
+# lost an element written just before the tile was stored, also with a (guarded)
+# large array next to them. Sources with at least this many bytes in small
+# private arrays (16 to 127 bytes each) have those guarded, too. The total is an
+# empirical margin below the smallest known failure, not a known compiler limit.
+CROWD_MIN_ARRAY_BYTES = 16
+CROWD_MIN_TOTAL_BYTES = 144
 
 _PRAGMA = '_Pragma("clang loop unroll(disable)") '
 _FOR = re.compile(r"\bfor\s*\(")
@@ -215,6 +227,33 @@ def private_aggregates(source: str) -> tuple[int, int]:
     return largest, total
 
 
+def _small_arrays_crowded(source: str) -> bool:
+    """Whether the small private arrays / array-holding structs of ``source``
+    add up to :data:`CROWD_MIN_TOTAL_BYTES`."""
+    structs = _struct_sizes(source)
+    total = 0
+    for m in _DECL.finditer(_STRUCT_DEF.sub("", source)):
+        t = _scalar_type_bytes(m.group("type"), structs)
+        if t is None:
+            continue
+        size, aggregate = t
+        if m.group("dims"):
+            size *= _dims_count(m.group("dims"))
+            aggregate = True
+        if aggregate and CROWD_MIN_ARRAY_BYTES <= size < GUARD_MIN_AGGREGATE_BYTES:
+            total += size
+    return total >= CROWD_MIN_TOTAL_BYTES
+
+
+def _guard_min_bytes(mode: str, source: str) -> int:
+    """Size from which private arrays of ``source`` are guarded, 0 for none."""
+    if mode == "off":
+        return 0
+    if _small_arrays_crowded(source):
+        return CROWD_MIN_ARRAY_BYTES
+    return GUARD_MIN_AGGREGATE_BYTES if mode in ("all", "force") or needs_guard(source) else 0
+
+
 def needs_guard(source: str) -> bool:
     largest, _total = private_aggregates(source)
     if largest >= GUARD_MIN_AGGREGATE_BYTES:
@@ -298,27 +337,27 @@ def _selected(name: str, source: str, force: bool) -> bool:
     return not only or any(part and part in name for part in only.split(","))
 
 
-def _apply(source: str, mode: str) -> str:
+def _apply(source: str, mode: str, min_bytes: int = GUARD_MIN_AGGREGATE_BYTES) -> str:
     if mode == "force":
         return disable_unrolling(source, override_hints=True)
-    return opaque_indices(source)
+    return opaque_indices(source, min_bytes)
 
 
 def guard(source: str, name: str = "") -> str:
     """Return the source to hand to Apple's compiler (see module docstring)."""
     mode = _mode()
-    guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(source))
-    guarded = guarded and _selected(name, source, mode == "force")
+    min_bytes = _guard_min_bytes(mode, source)
+    guarded = min_bytes > 0 and _selected(name, source, mode == "force")
     _log(name, source, guarded)
-    return _apply(source, mode) if guarded else source
+    return _apply(source, mode, min_bytes) if guarded else source
 
 
 def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
     """:func:`guard` for a kernel given as separate helper header and body
     (the MLX ``metal_kernel`` path); the rule looks at both together."""
     mode = _mode()
-    guarded = mode in ("all", "force") or (mode == "auto" and needs_guard(header + "\n" + source))
-    guarded = guarded and _selected(name, header + "\n" + source, mode == "force")
+    min_bytes = _guard_min_bytes(mode, header + "\n" + source)
+    guarded = min_bytes > 0 and _selected(name, header + "\n" + source, mode == "force")
     _log(name, header + "\n" + source, guarded)
     if not guarded:
         return header, source
@@ -327,7 +366,7 @@ def guard_parts(header: str, source: str, name: str = "") -> tuple[str, str]:
     # MLX wraps the body into its own kernel function: transform both parts
     # as one text, then split them again.
     sep = "\n//__WP_MLX_BODY__\n"
-    both = opaque_indices(header + sep + "void __wp_mlx_body() {\n" + source + "\n}\n")
+    both = opaque_indices(header + sep + "void __wp_mlx_body() {\n" + source + "\n}\n", min_bytes)
     h, _, b = both.partition(sep)
     b = b[b.index("{\n") + 2 : b.rstrip().rindex("}")]
     return h, b

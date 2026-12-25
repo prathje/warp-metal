@@ -6,6 +6,7 @@
 - element writes to a tile parameter of a ``@wp.func`` reach the caller's tile;
 - such writes with a lane's own operands, or on one lane only, do not run on
   per-lane copies of a shared tile in a block kernel;
+- kernels with many small tiles are guarded against Apple's compiler, too;
 - the artifact cache key covers every Metal codegen source;
 - CPU launches wait for Metal work on arrays held by an array of structs or
   set as raw ctypes.
@@ -141,6 +142,120 @@ class TestMetalR16V42GapsReview(unittest.TestCase):
             """
         )
         _run_with_metal_native(self, snippet, timeout=180)
+
+    def test_many_small_tiles_keep_their_writes(self):
+        # Reduced from a random kernel. Apple's compiler lost ``t[1, 0] = -1`` in ``last``: no
+        # private array is large here, but together the 3x3 tiles fill the registers.
+        snippet = textwrap.dedent(
+            """
+            import numpy as np
+            wp.config.enable_backward = False
+
+            N = 3
+            Tile = wp.tile(dtype=float, shape=(N, N), storage="shared")
+
+            @wp.func
+            def red(x: float) -> float:
+                return wp.tile_reduce(wp.add, wp.tile(x, preserve_type=True))[0]
+
+            @wp.func
+            def f6(a: wp.array3d[float], s: wp.array2d[float], o: wp.array3d[float], w: int, l: int) -> float:
+                t = wp.tile_load(a[w], shape=(N, N), storage="shared")
+                if l == 0:
+                    s[w, 2] = 0.75
+                u = float(0.75)
+                for i in range(l, N, wp.block_dim()):
+                    t[i, 0] = a[w, i, 2] * u
+                wp.tile_store(o[w], t)
+                return u * 0.5 + 0.5
+
+            @wp.func
+            def f1(a: wp.array3d[float], s: wp.array2d[float], o: wp.array3d[float], w: int, l: int) -> float:
+                t = wp.tile_zeros(shape=(N, N), dtype=float, storage="shared")
+                for k in range(3):
+                    x5 = t[1, 2]
+                    for b in range(0, N, wp.block_dim()):
+                        i = b + l
+                        ii = wp.min(i, N - 1)
+                        wp.tile_scatter_add(t, ii, 0, a[w, ii, 0] * x5, i < N, False)
+                    u7 = f6(a, s, o, w, l)
+                for i in range(l, N, wp.block_dim()):
+                    t[i, 2] = a[w, i, 1] * 0.75
+                e = float(0.0)
+                for i in range(l, N, wp.block_dim()):
+                    e += a[w, i, 2] * 0.625
+                u = red(e) / float(N)
+                return u * 0.5 - 0.375
+
+            @wp.func
+            def f28(a: wp.array3d[float], nit: wp.array[int], w: int, l: int, p: Tile, q: float) -> float:
+                t = wp.tile_load(a[w], shape=(N, N), storage="shared")
+                k = int(0)
+                while k < nit[w]:
+                    e = float(0.0)
+                    for i in range(l, N, wp.block_dim()):
+                        e += t[i, 2] * 0.25
+                    k += 1
+                if q * 0.5 + 0.125 > 0.125:
+                    for b in range(0, N, wp.block_dim()):
+                        i = b + l
+                        ii = wp.min(i, N - 1)
+                        wp.tile_scatter_add(t, ii, 0, a[w, ii, 1], i < N, False)
+                return p[2, 1]
+
+            @wp.func
+            def last(a: wp.array3d[float], nit: wp.array[int], o: wp.array3d[float], w: int, l: int) -> float:
+                t = wp.tile_zeros(shape=(N, N), dtype=float, storage="shared")
+                e = float(0.0)
+                for i in range(l, N, wp.block_dim()):
+                    e += t[i, 0] * 0.625
+                u = red(e) / float(N)
+                v = -1.0
+                if l == 0:
+                    t[1, 0] = v
+                r = f28(a, nit, w, l, t, u)
+                wp.tile_store(o[w], t)
+                return t[1, 1]
+
+            @wp.kernel(module="unique")
+            def k(a: wp.array3d[float], nit: wp.array[int], s: wp.array2d[float], o: wp.array3d[float]):
+                w, l = wp.tid()
+                u = f1(a, s, o, w, l)
+                x = u * 0.5 + a[w, 2, 0]
+                if l == 0:
+                    s[w, 2] = x
+                r = last(a, nit, o, w, l)
+
+            an = (np.random.default_rng(1221).integers(0, 9, (5, N, N)) / 8.0).astype(np.float32)
+            nit = np.arange(5, dtype=np.int32)
+            res = {}
+            for dev in ("cpu", "metal:0"):
+                s = wp.zeros((5, N), dtype=float, device=dev)
+                o = wp.zeros((5, N, N), dtype=float, device=dev)
+                wp.launch_tiled(
+                    k, dim=5, inputs=[wp.array(an, device=dev), wp.array(nit, device=dev), s, o], block_dim=32, device=dev
+                )
+                res[dev] = (s.numpy(), o.numpy())
+            np.testing.assert_array_equal(res["cpu"][1][:, 1, 0], -1.0)
+            np.testing.assert_array_equal(res["cpu"][1], res["metal:0"][1])
+            np.testing.assert_allclose(res["cpu"][0], res["metal:0"][0], rtol=1e-6)
+            """
+        )
+        _run_with_metal_native(self, snippet, timeout=180)
+
+    def test_small_arrays_are_guarded_next_to_large_ones(self):
+        from warp._src.metal_unroll_guard import guard  # noqa: PLC0415
+
+        def source(small, large):
+            body = "".join(f"    T s{i}; s{i}.c[0] = o[{i}];\n" for i in range(small))
+            body += "    float b[64]; b[1] = o[0];\n" if large else ""
+            body += "".join(f"    o[{i}] = s{i}.c[0];\n" for i in range(small))
+            return "struct T { float c[9]; };\nkernel void k(device float* o [[buffer(0)]]) {\n" + body + "}\n"
+
+        with mock.patch.dict(os.environ, {"WARP_METAL_UNROLL_GUARD": "auto"}):
+            for large in (False, True):
+                self.assertNotIn("s0.c[0]", guard(source(15, large), "crowded"))
+                self.assertIn("s0.c[0]", guard(source(2, large), "few"))
 
     def test_artifact_key_covers_codegen_sources(self):
         # A kernel cached before a change to one of these must not be reused after it.
